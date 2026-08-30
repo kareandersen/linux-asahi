@@ -16,6 +16,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/reset-controller.h>
 #include <linux/module.h>
+#include <linux/string.h>
 
 #define APPLE_PMGR_RESET        BIT(31)
 #define APPLE_PMGR_AUTO_ENABLE  BIT(28)
@@ -37,6 +38,16 @@
 
 #define APPLE_PMGR_PS_SET_TIMEOUT 100
 #define APPLE_PMGR_RESET_TIME 1
+
+static char *ignore_always_on;
+module_param(ignore_always_on, charp, 0444);
+MODULE_PARM_DESC(ignore_always_on,
+		 "Comma-separated (no spaces) list of power domain labels (the DT label property, e.g. atc1_common) whose apple,always-on property is ignored. DANGEROUS: the domain becomes eligible for power-off at runtime, not just in sleep; listing a critical domain (aic, mcc, dcs*, fabric) will hang the SoC.");
+
+static bool apple_pmgr_ps_ignore_always_on(const char *name)
+{
+	return ignore_always_on && parse_option_str(ignore_always_on, name);
+}
 
 struct apple_pmgr_ps {
 	struct device *dev;
@@ -237,6 +248,8 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	int ret;
 	const char *name;
 	bool active;
+	bool always_on;
+	bool ignored;
 
 	regmap = syscon_node_to_regmap(node->parent);
 	if (IS_ERR(regmap))
@@ -280,15 +293,28 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	if (of_property_read_bool(node, "apple,externally-clocked"))
 		ps->externally_clocked = true;
 
+	always_on = of_property_read_bool(node, "apple,always-on");
+	ignored = always_on && apple_pmgr_ps_ignore_always_on(name);
+	if (ignored) {
+		dev_warn(dev, "%s: ignoring apple,always-on; domain may power off at runtime\n",
+			 name);
+		always_on = false;
+	}
+
 	active = apple_pmgr_ps_is_active(ps);
-	if (of_property_read_bool(node, "apple,always-on")) {
+	if (always_on) {
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
 			dev_warn(dev, "always-on domain %s is not on at boot\n", name);
 			/* Turn it on so pm_genpd_init does not fail */
 			active = apple_pmgr_ps_power_on(&ps->genpd) == 0;
 		}
-	} else if (active) {
+	} else if (active && !ignored) {
+		/*
+		 * Not applied to explicitly ignored domains: DEFER_OFF and
+		 * ACTIVE_WAKEUP can silently keep the domain powered across
+		 * suspend, defeating the point of ignoring always-on.
+		 */
 		ps->genpd.flags |= GENPD_FLAG_DEFER_OFF | GENPD_FLAG_ACTIVE_WAKEUP;
 	}
 
