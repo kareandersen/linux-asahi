@@ -33,6 +33,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/phy/phy.h>
+#include <linux/pm.h>
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
 #include <linux/soc/apple/tunable.h>
@@ -612,9 +613,12 @@ struct atcphy_hw {
  * @tunables.lane_dp: DisplayPort lane-specific tunables
  * @tunables.lane_usb4: USB4 lane-specific tunables
  * @mode: Current PHY operating mode
+ * @req_mode: Mode last requested by the Type-C stack, restored at resume
  * @swap_lanes: True if lanes must be swapped due to cable orientation
  * @dp_link_rate: DisplayPort link rate
  * @pipehandler_up: True if the PIPE mux ("pipehandler") is set to USB3 or USB4 mode
+ * @pipehandler_host: True if the pipehandler was last configured for host mode
+ * @pipehandler_was_up: Pipehandler state latched at suspend, restored at resume
  * @regs: Memory-mapped registers
  * @regs.core: Core registers
  * @regs.axi2af: AXI to Apple Fabric interface registers
@@ -648,9 +652,12 @@ struct apple_atcphy {
 
 	const struct atcphy_hw *hw;
 	enum atcphy_mode mode;
+	enum atcphy_mode req_mode;
 	int dp_link_rate;
 	bool swap_lanes;
 	bool pipehandler_up;
+	bool pipehandler_host;
+	bool pipehandler_was_up;
 
 	struct {
 		void __iomem *core;
@@ -2021,8 +2028,10 @@ static int atcphy_usb3_set_mode(struct phy *phy, enum phy_mode mode, int submode
 
 	switch (mode) {
 	case PHY_MODE_USB_HOST:
+		atcphy->pipehandler_host = true;
 		return atcphy_configure_pipehandler(atcphy, true);
 	case PHY_MODE_USB_DEVICE:
+		atcphy->pipehandler_host = false;
 		return atcphy_configure_pipehandler(atcphy, false);
 	default:
 		return -EINVAL;
@@ -2317,6 +2326,8 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 		target_mode = APPLE_ATCPHY_MODE_OFF;
 	}
 
+	atcphy->req_mode = target_mode;
+
 	if (atcphy->mode == target_mode)
 		return 0;
 
@@ -2476,10 +2487,94 @@ static int atcphy_probe(struct platform_device *pdev)
 		return ret;
 
 	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy->req_mode = APPLE_ATCPHY_MODE_OFF;
 	atcphy->pipehandler_up = false;
 
 	return atcphy_probe_finalize(atcphy);
 }
+
+/*
+ * The noirq phase is used so that no Type-C mux update from the tipd
+ * controller (whose interrupt stays enabled until suspend_device_irqs())
+ * can race with the teardown or clobber req_mode before the replay.
+ */
+static int atcphy_suspend_noirq(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&atcphy->lock);
+
+	/*
+	 * dwc3 has no suspend path of its own and keeps its PIPE interface
+	 * attached; park the pipehandler on the dummy PHY before cutting
+	 * power, like the unplug teardown does. Latch the state so resume
+	 * can rebuild it.
+	 */
+	atcphy->pipehandler_was_up = atcphy->pipehandler_up;
+	if (atcphy->pipehandler_up) {
+		ret = atcphy_configure_pipehandler_dummy(atcphy);
+		if (ret)
+			dev_warn(dev, "failed to switch pipe to dummy at suspend: %d\n", ret);
+		atcphy->pipehandler_up = false;
+	}
+
+	atcphy_usb2_power_off(atcphy);
+
+	/*
+	 * Force the PHY fully off so its power domain is allowed to power
+	 * down for the duration of the sleep; the hardware state is rebuilt
+	 * from scratch at resume. Failure here must not abort system sleep.
+	 */
+	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF) {
+		ret = atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+		if (ret)
+			dev_warn(dev, "failed to power off PHY at suspend: %d\n", ret);
+	}
+
+	return 0;
+}
+
+static int atcphy_resume_noirq(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+	int ret;
+
+	guard(mutex)(&atcphy->lock);
+
+	/*
+	 * The power domain may have been cut during sleep. Re-establish the
+	 * same baseline as at probe time, then replay the mode last requested
+	 * by the Type-C stack and rebuild the pipehandler: neither dwc3 nor
+	 * the tipd controller reconfigures anything at resume for a
+	 * connection that survived sleep. Errors are logged but not returned;
+	 * a replug recovers the port via the regular mux path.
+	 */
+	atcphy_usb2_power_off(atcphy);
+	atcphy_power_off(atcphy);
+	atcphy_setup_pipehandler(atcphy);
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+
+	if (atcphy->req_mode == APPLE_ATCPHY_MODE_OFF)
+		return 0;
+
+	ret = atcphy_configure(atcphy, atcphy->req_mode);
+	if (ret) {
+		dev_warn(dev, "failed to restore mode %d at resume: %d\n",
+			 atcphy->req_mode, ret);
+		return 0;
+	}
+
+	if (atcphy->pipehandler_was_up) {
+		ret = atcphy_configure_pipehandler(atcphy, atcphy->pipehandler_host);
+		if (ret)
+			dev_warn(dev, "failed to restore pipehandler at resume: %d\n", ret);
+	}
+
+	return 0;
+}
+
+static DEFINE_NOIRQ_DEV_PM_OPS(atcphy_pm_ops, atcphy_suspend_noirq, atcphy_resume_noirq);
 
 static const struct atcphy_hw atcphy_hw_t8103 = {
 	.gen = ATCPHY_GENERATION_T8103,
@@ -2504,6 +2599,7 @@ static struct platform_driver atcphy_driver = {
 	.driver = {
 		.name = "phy-apple-atc",
 		.of_match_table = atcphy_match,
+		.pm = pm_sleep_ptr(&atcphy_pm_ops),
 	},
 	.probe = atcphy_probe,
 };
