@@ -17,6 +17,7 @@
 #include <linux/of.h>
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 
 /*
  * T602x register interface is cleary different so most of the names below are
@@ -94,6 +95,7 @@ struct apple_dpxbar_hw {
 
 struct apple_dpxbar {
 	struct device *dev;
+	const struct apple_dpxbar_hw *hw;
 	void __iomem *regs;
 	int selected_dispext[MUX_MAX];
 	spinlock_t lock;
@@ -364,6 +366,43 @@ static const struct mux_control_ops apple_dpxbar_t602x_ops = {
 	.set = apple_dpxbar_set_t602x,
 };
 
+static void apple_dpxbar_apply_tunable(struct apple_dpxbar *dpxbar)
+{
+	if (of_device_is_compatible(dpxbar->dev->of_node,
+				    "apple,t6020-display-crossbar"))
+		return;
+
+	readl(dpxbar->regs + UNK_TUNABLE);
+	writel(dpxbar->hw->tunable, dpxbar->regs + UNK_TUNABLE);
+	readl(dpxbar->regs + UNK_TUNABLE);
+}
+
+static int apple_dpxbar_resume_noirq(struct device *dev)
+{
+	struct mux_chip *mux_chip = dev_get_drvdata(dev);
+	struct apple_dpxbar *dpxbar = mux_chip_priv(mux_chip);
+
+	/*
+	 * All register state is lost if the power domain was shut off during
+	 * sleep. The routes cached by the mux core are still valid, replay
+	 * them; the shadow route state is cleared first because the previous
+	 * routes no longer exist in hardware.
+	 */
+	apple_dpxbar_apply_tunable(dpxbar);
+
+	for (unsigned int i = 0; i < MUX_MAX; ++i)
+		dpxbar->selected_dispext[i] = -1;
+
+	for (unsigned int i = 0; i < MUX_MAX; ++i) {
+		struct mux_control *mux = &mux_chip->mux[i];
+		int state = mux->cached_state;
+
+		mux_chip->ops->set(mux, state < 0 ? MUX_IDLE_DISCONNECT : state);
+	}
+
+	return 0;
+}
+
 static int apple_dpxbar_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -382,15 +421,14 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	spin_lock_init(&dpxbar->lock);
 
 	dpxbar->dev = dev;
+	dpxbar->hw = hw;
 	dpxbar->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dpxbar->regs))
 		return PTR_ERR(dpxbar->regs);
 
-	if (!of_device_is_compatible(dev->of_node, "apple,t6020-display-crossbar")) {
-		readl(dpxbar->regs + UNK_TUNABLE);
-		writel(hw->tunable, dpxbar->regs + UNK_TUNABLE);
-		readl(dpxbar->regs + UNK_TUNABLE);
-	}
+	platform_set_drvdata(pdev, mux_chip);
+
+	apple_dpxbar_apply_tunable(dpxbar);
 
 	for (unsigned int i = 0; i < MUX_MAX; ++i) {
 		mux_chip->mux[i].states = hw->n_ufp;
@@ -449,10 +487,14 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_dpxbar_ids);
 
+static DEFINE_NOIRQ_DEV_PM_OPS(apple_dpxbar_pm_ops, NULL,
+			       apple_dpxbar_resume_noirq);
+
 static struct platform_driver apple_dpxbar_driver = {
 	.driver = {
 		.name = "apple-display-crossbar",
 		.of_match_table	= apple_dpxbar_ids,
+		.pm = pm_sleep_ptr(&apple_dpxbar_pm_ops),
 	},
 	.probe = apple_dpxbar_probe,
 };
