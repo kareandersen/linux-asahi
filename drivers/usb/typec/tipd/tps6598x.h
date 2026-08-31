@@ -375,6 +375,7 @@ struct cd321x {
 	struct usb_pd_identity cur_partner_identity;
 
 	struct fwnode_handle *connector_fwnode;
+	struct fwnode_handle *self_fwnode;
 };
 
 struct sn201202x {

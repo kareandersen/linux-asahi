@@ -686,7 +686,9 @@ static void cd321x_update_work(struct work_struct *work)
 		usb_role_switch_set_role(tps->role_sw, USB_ROLE_NONE);
 
 	if (cd321x->connector_fwnode && (!dp_hpd || dp_hpd_changed)) {
-		drm_connector_oob_hotplug_event(cd321x->connector_fwnode, connector_status_disconnected);
+		drm_connector_oob_hotplug_event_source(cd321x->connector_fwnode,
+						       cd321x->self_fwnode,
+						       connector_status_disconnected);
 	}
 
 	/* Process partner disconnection or change */
@@ -746,7 +748,9 @@ static void cd321x_update_work(struct work_struct *work)
 	usb_role_switch_set_role(tps->role_sw, new_role);
 
 	if (cd321x->connector_fwnode && dp_hpd)
-		drm_connector_oob_hotplug_event(cd321x->connector_fwnode, connector_status_connected);
+		drm_connector_oob_hotplug_event_source(cd321x->connector_fwnode,
+						       cd321x->self_fwnode,
+						       connector_status_connected);
 
 	power_supply_changed(tps->psy);
 }
@@ -1204,8 +1208,10 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 
 	if (fwnode_property_present(fwnode, "displayport"))
 		connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
-	if (!IS_ERR_OR_NULL(connector_fwnode))
+	if (!IS_ERR_OR_NULL(connector_fwnode)) {
 		cd321x->connector_fwnode = connector_fwnode;
+		cd321x->self_fwnode = fwnode_handle_get(fwnode);
+	}
 
 	cd321x->state.alt = NULL;
 	cd321x->state.mode = TYPEC_STATE_SAFE;
