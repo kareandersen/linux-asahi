@@ -7,6 +7,7 @@
 #include <linux/backlight.h>
 #include <linux/device.h>
 #include <linux/ioport.h>
+#include <linux/list.h>
 #include <linux/mutex.h>
 #include <linux/mux/consumer.h>
 #include <linux/phy/phy.h>
@@ -259,7 +260,8 @@ struct apple_dcp {
 
 	/*
 	 * Fixed output of this pipe, from a static "dp-phy". On dcpext0 this
-	 * is the DP-to-HDMI converter; NULL on a pure Type-C pipe.
+	 * is the DP-to-HDMI converter, which keeps priority over the Type-C
+	 * pool below; NULL on a pure Type-C pipe.
 	 */
 	struct phy *static_phy;
 	u32 static_dptx_phy;
@@ -278,6 +280,15 @@ struct apple_dcp {
 	unsigned int num_dp_phys;
 	int active_dp_phy;
 	unsigned int mux_index;
+
+	/*
+	 * Display pipe pool membership. @pool_node and @pool_source are
+	 * owned by the pool arbiter in dcp.c and protected by its lock, not
+	 * by @hpd_mutex. @pool_source is the Type-C connector fwnode this
+	 * pipe is currently lent to (a held reference), NULL when free.
+	 */
+	struct list_head pool_node;
+	struct fwnode_handle *pool_source;
 
 	struct gpio_desc *hdmi_hpd;
 	struct gpio_desc *hdmi_pwren;
