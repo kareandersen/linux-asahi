@@ -12,6 +12,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/reset.h>
 
 #include "glue.h"
@@ -181,6 +182,7 @@ static int dwc3_apple_core_probe(struct dwc3_apple *appledwc)
 	probe_data.res = appledwc->mmio_resource;
 	probe_data.ignore_clocks_and_resets = true;
 	probe_data.skip_core_init_mode = true;
+	probe_data.glue_owned_pm_runtime = true;
 	probe_data.properties = DWC3_DEFAULT_PROPERTIES;
 
 	ret = dwc3_core_probe(&probe_data);
@@ -350,12 +352,16 @@ static int dwc3_apple_exit(struct dwc3_apple *appledwc)
 	return 0;
 }
 
-static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
+static bool dwc3_apple_cable_active(enum dwc3_apple_state state)
 {
-	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
+	return state == DWC3_APPLE_HOST || state == DWC3_APPLE_DEVICE;
+}
+
+static int __dwc3_apple_set_role(struct dwc3_apple *appledwc, enum usb_role role)
+{
 	int ret;
 
-	guard(mutex)(&appledwc->lock);
+	lockdep_assert_held(&appledwc->lock);
 
 	/*
 	 * Skip role switches if appledwc is already in the desired state. The
@@ -394,6 +400,38 @@ static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role ro
 		dev_err(appledwc->dev, "Invalid target role: %d\n", role);
 		return -EINVAL;
 	}
+}
+
+static int dwc3_usb_role_switch_set(struct usb_role_switch *sw, enum usb_role role)
+{
+	struct dwc3_apple *appledwc = usb_role_switch_get_drvdata(sw);
+	int ret;
+
+	/*
+	 * The runtime PM refcount tracks cable presence so that genpd can
+	 * power down the ATC domains of empty ports. Resume before taking
+	 * the lock: the domain must be up before any register access, and
+	 * runtime resume must not run under appledwc->lock.
+	 */
+	ret = pm_runtime_resume_and_get(appledwc->dev);
+	if (ret < 0)
+		return ret;
+
+	scoped_guard(mutex, &appledwc->lock) {
+		bool was_active = dwc3_apple_cable_active(appledwc->state);
+		bool now_active;
+
+		ret = __dwc3_apple_set_role(appledwc, role);
+
+		now_active = dwc3_apple_cable_active(appledwc->state);
+		if (now_active && !was_active)
+			pm_runtime_get_noresume(appledwc->dev);
+		else if (!now_active && was_active)
+			pm_runtime_put_noidle(appledwc->dev);
+	}
+
+	pm_runtime_put(appledwc->dev);
+	return ret;
 }
 
 static enum usb_role dwc3_usb_role_switch_get(struct usb_role_switch *sw)
@@ -475,10 +513,27 @@ static int dwc3_apple_probe(struct platform_device *pdev)
 	 * details.
 	 */
 	appledwc->state = DWC3_APPLE_PROBE_PENDING;
-	ret = dwc3_apple_setup_role_switch(appledwc);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret, "Failed to setup role switch\n");
 
+	/*
+	 * Runtime PM must be up before the role switch registers: the first
+	 * cable event resumes us through dwc3_usb_role_switch_set. With no
+	 * cable the device idles, letting genpd power down the ATC domains.
+	 * There are no runtime callbacks; all hardware state is rebuilt from
+	 * scratch on every cable connection anyway.
+	 */
+	pm_runtime_set_active(dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
+	pm_runtime_get_noresume(dev);
+
+	ret = dwc3_apple_setup_role_switch(appledwc);
+	if (ret) {
+		pm_runtime_put_noidle(dev);
+		return dev_err_probe(&pdev->dev, ret, "Failed to setup role switch\n");
+	}
+
+	pm_runtime_put(dev);
 	return 0;
 }
 
@@ -486,10 +541,14 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 {
 	struct dwc3 *dwc = platform_get_drvdata(pdev);
 	struct dwc3_apple *appledwc = to_dwc3_apple(dwc);
+	bool was_active;
+
+	pm_runtime_get_sync(appledwc->dev);
 
 	guard(mutex)(&appledwc->lock);
 
 	usb_role_switch_unregister(appledwc->role_sw);
+	was_active = dwc3_apple_cable_active(appledwc->state);
 
 	/*
 	 * If we're still in DWC3_APPLE_PROBE_PENDING we never got any cable connected event and
@@ -499,6 +558,10 @@ static void dwc3_apple_remove(struct platform_device *pdev)
 	dwc3_apple_exit(appledwc);
 	if (appledwc->state != DWC3_APPLE_PROBE_PENDING)
 		dwc3_core_remove(&appledwc->dwc);
+
+	if (was_active)
+		pm_runtime_put_noidle(appledwc->dev);
+	pm_runtime_put(appledwc->dev);
 }
 
 static const struct of_device_id dwc3_apple_of_match[] = {

@@ -32,6 +32,8 @@ struct dwc3_properties {
  *		be ignored by the DWC3 core, as they are managed by the glue
  * @skip_core_init_mode: Skip the finial initialization of the target mode, as
  *		it must be managed by the glue
+ * @glue_owned_pm_runtime: runtime PM is enabled and managed by the glue; the
+ *		DWC3 core must not enable or forbid it itself
  * @properties: dwc3 software manage properties
  */
 struct dwc3_probe_data {
@@ -39,6 +41,7 @@ struct dwc3_probe_data {
 	struct resource *res;
 	bool ignore_clocks_and_resets;
 	bool skip_core_init_mode;
+	bool glue_owned_pm_runtime;
 	struct dwc3_properties properties;
 };
 
