@@ -106,6 +106,12 @@
 	hdmi-pwren-gpios = <&smc_gpio 23 GPIO_ACTIVE_HIGH>;
 	dp2hdmi-pwren-gpios = <&smc_gpio 6 GPIO_ACTIVE_HIGH>;
 
+	/*
+	 * Fixed DP-to-HDMI output on atcphy3. mux-index 0 is dispext0,0,
+	 * this pipe's crossbar target; it applies to the fixed route and,
+	 * where the Type-C pool below is enabled, to every crossbar this
+	 * pipe claims for a Type-C source.
+	 */
 	phys = <&atcphy3 PHY_TYPE_DP>;
 	phy-names = "dp-phy";
 	mux-controls = <&atcphy3_xbar 0>;
@@ -289,7 +295,12 @@
 	status = "okay";
 	apple,connector-type = "DP";
 
-	/* hacks: any-port DP via dynamic PHY selection */
+	/*
+	 * hacks: any-port DP via dynamic PHY selection. Preferred member of
+	 * the display pipe pool: no fixed output, so a Type-C display lands
+	 * here first. mux-index 2 is dispext1,0, this pipe's crossbar
+	 * target.
+	 */
 	phys = <&atcphy0 PHY_TYPE_DP>, <&atcphy1 PHY_TYPE_DP>,
 	       <&atcphy2 PHY_TYPE_DP>;
 	phy-names = "dp-phy0", "dp-phy1", "dp-phy2";
@@ -297,6 +308,22 @@
 		       <&atcphy2_xbar 0>;
 	mux-control-names = "dp-xbar0", "dp-xbar1", "dp-xbar2";
 	mux-index = <2>;
+};
+
+/*
+ * hacks: second pipe of the pool. dcpext0 keeps its fixed DP-to-HDMI
+ * output ("dp-phy"/"dp-xbar" on atcphy3, unchanged) and additionally
+ * offers the same three Type-C PHYs. The driver only routes a Type-C
+ * display here when dcpext1 is taken and the HDMI port is idle, so HDMI
+ * behaviour is unaffected.
+ */
+&dcpext0 {
+	phys = <&atcphy3 PHY_TYPE_DP>, <&atcphy0 PHY_TYPE_DP>,
+	       <&atcphy1 PHY_TYPE_DP>, <&atcphy2 PHY_TYPE_DP>;
+	phy-names = "dp-phy", "dp-phy0", "dp-phy1", "dp-phy2";
+	mux-controls = <&atcphy3_xbar 0>, <&atcphy0_xbar 0>,
+		       <&atcphy1_xbar 0>, <&atcphy2_xbar 0>;
+	mux-control-names = "dp-xbar", "dp-xbar0", "dp-xbar1", "dp-xbar2";
 };
 
 &dpaudio2 {
