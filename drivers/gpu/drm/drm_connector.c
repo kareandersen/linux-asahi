@@ -3535,6 +3535,38 @@ void drm_connector_oob_hotplug_event(struct fwnode_handle *connector_fwnode,
 }
 EXPORT_SYMBOL(drm_connector_oob_hotplug_event);
 
+/**
+ * drm_connector_oob_hotplug_event_source - Report out-of-band hotplug event
+ *                                          with its source to a connector
+ * @connector_fwnode: fwnode_handle to report the event on
+ * @source_fwnode: fwnode_handle of the originating connector
+ * @status: hot plug detect logical state
+ *
+ * As drm_connector_oob_hotplug_event(), but additionally passes the fwnode
+ * of the physical connector the event originated from, for drm_connectors
+ * fed by more than one physical port.
+ */
+void drm_connector_oob_hotplug_event_source(struct fwnode_handle *connector_fwnode,
+					    struct fwnode_handle *source_fwnode,
+					    enum drm_connector_status status)
+{
+	struct drm_connector *connector;
+
+	connector = drm_connector_find_by_fwnode(connector_fwnode);
+	if (IS_ERR(connector))
+		return;
+
+	if (connector->funcs->oob_hotplug_event_source)
+		connector->funcs->oob_hotplug_event_source(connector,
+							   source_fwnode,
+							   status);
+	else if (connector->funcs->oob_hotplug_event)
+		connector->funcs->oob_hotplug_event(connector, status);
+
+	drm_connector_put(connector);
+}
+EXPORT_SYMBOL(drm_connector_oob_hotplug_event_source);
+
 
 /**
  * DOC: Tile group

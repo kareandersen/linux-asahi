@@ -1707,6 +1707,19 @@ struct drm_connector_funcs {
 				  enum drm_connector_status status);
 
 	/**
+	 * @oob_hotplug_event_source:
+	 *
+	 * As @oob_hotplug_event, but additionally receives the fwnode of the
+	 * originating connector (e.g. the USB Type-C connector the event came
+	 * from), for drivers that multiplex several physical ports onto a
+	 * single drm_connector. Optional; when unset, @oob_hotplug_event is
+	 * called instead.
+	 */
+	void (*oob_hotplug_event_source)(struct drm_connector *connector,
+					 struct fwnode_handle *source_fwnode,
+					 enum drm_connector_status status);
+
+	/**
 	 * @debugfs_init:
 	 *
 	 * Allows connectors to create connector-specific debugfs files.
@@ -2522,6 +2535,9 @@ drm_connector_is_unregistered(struct drm_connector *connector)
 
 void drm_connector_oob_hotplug_event(struct fwnode_handle *connector_fwnode,
 				     enum drm_connector_status status);
+void drm_connector_oob_hotplug_event_source(struct fwnode_handle *connector_fwnode,
+					    struct fwnode_handle *source_fwnode,
+					    enum drm_connector_status status);
 const char *drm_get_connector_type_name(unsigned int connector_type);
 const char *drm_get_connector_status_name(enum drm_connector_status status);
 const char *drm_get_subpixel_order_name(enum subpixel_order order);
