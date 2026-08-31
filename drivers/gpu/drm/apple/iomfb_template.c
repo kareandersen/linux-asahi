@@ -565,6 +565,13 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 	}
 
 	if (!strcmp(req->key, "TimingElements")) {
+		/*
+		 * The firmware only sends this after it has read the sink's
+		 * capabilities, so a cached EDID belongs to whatever was here
+		 * before. Drop it before the mode list is replaced.
+		 */
+		dcp_connector_invalidate_edid(dcp->connector);
+
 		dcp->modes = enumerate_modes(&ctx, &dcp->nr_modes,
 					     dcp->width_mm, dcp->height_mm,
 					     dcp->notch_height);
@@ -577,6 +584,17 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 		}
 		if (dcp->nr_modes == 0)
 			dev_warn(dcp->dev, "TimingElements without valid modes!\n");
+
+		/*
+		 * A mode list which arrives after the hotplug callback - the
+		 * ordering is not guaranteed - would otherwise never reach
+		 * userspace, leaving it with the previous display's modes.
+		 * Re-probe unless a modeset is in flight, where the firmware
+		 * replays these properties for the display already in use.
+		 */
+		if (dcp->connector && dcp->connector->connected &&
+		    !dcp->during_modeset)
+			schedule_work(&dcp->connector->hotplug_wq);
 	} else if (!strcmp(req->key, "DisplayAttributes")) {
 		ret = parse_display_attributes(&ctx, &dcp->width_mm,
 					&dcp->height_mm);

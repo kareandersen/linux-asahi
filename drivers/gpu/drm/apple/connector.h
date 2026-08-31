@@ -41,4 +41,6 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 
 void dcp_connector_update_dict(struct apple_connector *connector, const char *key,
 			       struct dcp_chunks *chunks);
+
+void dcp_connector_invalidate_edid(struct apple_connector *connector);
 #endif

@@ -121,6 +121,27 @@ void apple_connector_debugfs_init(struct drm_connector *connector, struct dentry
 	}
 }
 
+/*
+ * Forget the EDID cached for the sink which was on this connector.
+ *
+ * dcp_get_modes() only asks the firmware for an EDID while this is NULL, so
+ * anything left behind here is handed to DRM as the identity - vendor, product,
+ * serial, name and modes - of whatever display shows up next on this connector.
+ * Every path which ends a link, and every path which is about to bring a new
+ * one up, has to drop it.
+ */
+void dcp_connector_invalidate_edid(struct apple_connector *connector)
+{
+	const struct drm_edid *drm_edid;
+
+	if (!connector)
+		return;
+
+	drm_edid = connector->drm_edid;
+	connector->drm_edid = NULL;
+	drm_edid_free(drm_edid);
+}
+
 static void dcp_connector_set_dict(struct apple_connector *connector,
 				   struct dcp_chunks *dict,
 				   struct dcp_chunks *chunks)

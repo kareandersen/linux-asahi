@@ -242,10 +242,8 @@ void dcp_hotplug(struct work_struct *work)
 	dev_info(dcp->dev, "%s() connected:%d valid_mode:%d nr_modes:%u\n", __func__,
 		 connector->connected, dcp->valid_mode, dcp->nr_modes);
 
-	if (!connector->connected) {
-		drm_edid_free(connector->drm_edid);
-		connector->drm_edid = NULL;
-	}
+	if (!connector->connected)
+		dcp_connector_invalidate_edid(connector);
 
 	/*
 	 * DCP defers link training until we set a display mode. But we set

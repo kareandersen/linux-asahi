@@ -257,8 +257,7 @@ static void dcp_rtk_crashed(void *cookie, const void *crashlog, size_t crashlog_
 	dev_err(dcp->dev, "DCP has crashed\n");
 	if (dcp->connector) {
 		dcp->connector->connected = 0;
-		drm_edid_free(dcp->connector->drm_edid);
-		dcp->connector->drm_edid = NULL;
+		dcp_connector_invalidate_edid(dcp->connector);
 		schedule_work(&dcp->connector->hotplug_wq);
 	}
 	complete(&dcp->start_done);
@@ -726,6 +725,16 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 		dcp->dptx_phy = dcp->static_dptx_phy;
 	}
 
+	/*
+	 * A link is about to come up on this pipe and the sink behind it may
+	 * be a different display than the last one. Anything cached from that
+	 * one is stale from here on, whether or not its disconnect was ever
+	 * seen (an event aimed at another pipe, a swap across suspend, a
+	 * connect which was refused with -EBUSY): force the probe which
+	 * follows this connect to read the EDID from the firmware again.
+	 */
+	dcp_connector_invalidate_edid(dcp->connector);
+
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
 	dcp->dptxport[port].atcphy = dcp->phy;
 	dptxport_connect(dcp->dptxport[port].service, 0, dcp->dptx_phy, dcp->dptx_die);
@@ -765,6 +774,15 @@ static void disconnected_hpd_event(struct apple_connector *con)
 {
 	if (con && con->connected) {
 		con->connected = 0;
+		/*
+		 * Clearing the flag here means the firmware's own hotplug
+		 * callback later sees no change and never queues
+		 * connector->hotplug_wq, so dcp_hotplug() - the only other
+		 * place which drops the EDID - does not run for this
+		 * disconnect. Drop it here or the next display on this
+		 * connector inherits this one's identity.
+		 */
+		dcp_connector_invalidate_edid(con);
 		drm_kms_helper_connector_hotplug_event(&con->base);
 	}
 }
