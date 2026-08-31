@@ -84,20 +84,27 @@ apple_connector_detect(struct drm_connector *connector, bool force)
 						  connector_status_disconnected;
 }
 
-static void apple_connector_oob_hotplug(struct drm_connector *connector,
-					enum drm_connector_status status)
+static void apple_connector_oob_hotplug_source(struct drm_connector *connector,
+					       struct fwnode_handle *source,
+					       enum drm_connector_status status)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
 
 	printk("#### oob_hotplug status:0x%x ####\n", (u32)status);
 
 	if (status == connector_status_connected)
-		dcp_dptx_connect_oob(apple_connector->dcp, 0);
+		dcp_dptx_connect_oob(apple_connector->dcp, 0, source);
 	else if (status == connector_status_disconnected)
-		dcp_dptx_disconnect_oob(apple_connector->dcp, 0);
+		dcp_dptx_disconnect_oob(apple_connector->dcp, 0, source);
 	else
 		dev_err(&apple_connector->dcp->dev, "unexpected connector status"
 			":0x%x in oob_hotplug event\n", (u32)status);
+}
+
+static void apple_connector_oob_hotplug(struct drm_connector *connector,
+					enum drm_connector_status status)
+{
+	apple_connector_oob_hotplug_source(connector, NULL, status);
 }
 
 static void apple_crtc_atomic_enable(struct drm_crtc *crtc,
@@ -248,6 +255,7 @@ static const struct drm_connector_funcs apple_connector_funcs = {
 	.detect			= apple_connector_detect,
 	.debugfs_init		= apple_connector_debugfs_init,
 	.oob_hotplug_event	= apple_connector_oob_hotplug,
+	.oob_hotplug_event_source = apple_connector_oob_hotplug_source,
 };
 
 static const struct drm_connector_helper_funcs apple_connector_helper_funcs = {
