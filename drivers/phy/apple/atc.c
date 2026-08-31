@@ -654,6 +654,7 @@ struct apple_atcphy {
 	const struct atcphy_hw *hw;
 	enum atcphy_mode mode;
 	enum atcphy_mode req_mode;
+	bool rpm_busy;
 	int dp_link_rate;
 	bool swap_lanes;
 	bool pipehandler_up;
@@ -2004,6 +2005,28 @@ static const struct phy_ops apple_atc_usb2_phy_ops = {
 	.set_mode = atcphy_usb2_set_mode,
 };
 
+/*
+ * Reconcile the runtime PM busy reference with the current mode. Must be
+ * called with atcphy->lock held after every place that changes atcphy->mode,
+ * no matter through which path (typec mux, dwc3 phy_power_off, system
+ * sleep): the reference is held exactly while the mode is not MODE_OFF.
+ */
+static void atcphy_rpm_track_mode(struct apple_atcphy *atcphy)
+{
+	bool busy = atcphy->mode != APPLE_ATCPHY_MODE_OFF;
+
+	lockdep_assert_held(&atcphy->lock);
+
+	if (busy == atcphy->rpm_busy)
+		return;
+
+	atcphy->rpm_busy = busy;
+	if (busy)
+		pm_runtime_get_noresume(atcphy->dev);
+	else
+		pm_runtime_put_noidle(atcphy->dev);
+}
+
 static int atcphy_usb3_power_off(struct phy *phy)
 {
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
@@ -2019,6 +2042,7 @@ static int atcphy_usb3_power_off(struct phy *phy)
 
 	if (atcphy->mode != APPLE_ATCPHY_MODE_OFF)
 		atcphy_configure(atcphy, APPLE_ATCPHY_MODE_OFF);
+	atcphy_rpm_track_mode(atcphy);
 
 	return 0;
 }
@@ -2377,7 +2401,6 @@ static int __atcphy_mux_set(struct apple_atcphy *atcphy,
 static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
 {
 	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
-	bool was_off, now_off;
 	int ret;
 
 	ret = pm_runtime_resume_and_get(atcphy->dev);
@@ -2385,15 +2408,10 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 		return ret;
 
 	mutex_lock(&atcphy->lock);
-	was_off = atcphy->mode == APPLE_ATCPHY_MODE_OFF;
 	ret = __atcphy_mux_set(atcphy, state);
-	now_off = atcphy->mode == APPLE_ATCPHY_MODE_OFF;
+	atcphy_rpm_track_mode(atcphy);
 	mutex_unlock(&atcphy->lock);
 
-	if (was_off && !now_off)
-		pm_runtime_get_noresume(atcphy->dev);
-	else if (!was_off && now_off)
-		pm_runtime_put_noidle(atcphy->dev);
 	pm_runtime_put(atcphy->dev);
 
 	return ret;
@@ -2638,6 +2656,7 @@ static int atcphy_suspend_noirq(struct device *dev)
 		if (ret)
 			dev_warn(dev, "failed to power off PHY at suspend: %d\n", ret);
 	}
+	atcphy_rpm_track_mode(atcphy);
 
 	return 0;
 }
@@ -2666,10 +2685,13 @@ static int atcphy_resume_noirq(struct device *dev)
 	 */
 	atcphy_rebuild_baseline(atcphy);
 
-	if (atcphy->req_mode == APPLE_ATCPHY_MODE_OFF)
+	if (atcphy->req_mode == APPLE_ATCPHY_MODE_OFF) {
+		atcphy_rpm_track_mode(atcphy);
 		return 0;
+	}
 
 	ret = atcphy_configure(atcphy, atcphy->req_mode);
+	atcphy_rpm_track_mode(atcphy);
 	if (ret) {
 		dev_warn(dev, "failed to restore mode %d at resume: %d\n",
 			 atcphy->req_mode, ret);
