@@ -1665,6 +1665,16 @@ static int atcphy_dp_configure(struct apple_atcphy *atcphy, enum atcphy_dp_link_
 	u32 reg;
 
 	guard(mutex)(&atcphy->lock);
+
+	/*
+	 * DCP firmware may still request link configuration after the port
+	 * already dropped out of a DP mode (unplug during link training);
+	 * the registers may be unpowered then, never touch them.
+	 */
+	if (atcphy->mode != APPLE_ATCPHY_MODE_DP &&
+	    atcphy->mode != APPLE_ATCPHY_MODE_USB3_DP)
+		return -ENODEV;
+
 	mode_cfg = atcphy_get_mode_config(atcphy, atcphy->mode);
 	cfg = &dp_lr_config[lr];
 
@@ -2083,6 +2093,7 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 	struct phy_configure_opts_dp *opts = &opts_->dp;
 	struct apple_atcphy *atcphy = phy_get_drvdata(phy);
 	enum atcphy_dp_link_rate link_rate;
+	int ret;
 
 	if (opts->set_voltages)
 		return -EINVAL;
@@ -2110,7 +2121,12 @@ static int atcphy_dpphy_configure(struct phy *phy, union phy_configure_opts *opt
 			return -EINVAL;
 		}
 
-		return atcphy_dp_configure(atcphy, link_rate);
+		ret = pm_runtime_resume_and_get(atcphy->dev);
+		if (ret < 0)
+			return ret;
+		ret = atcphy_dp_configure(atcphy, link_rate);
+		pm_runtime_put(atcphy->dev);
+		return ret;
 	}
 
 	return 0;
@@ -2176,6 +2192,10 @@ static int atcphy_dwc3_reset_assert(struct reset_controller_dev *rcdev, unsigned
 	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
 	int ret;
 
+	ret = pm_runtime_resume_and_get(atcphy->dev);
+	if (ret < 0)
+		return ret;
+
 	guard(mutex)(&atcphy->lock);
 
 	_atcphy_dwc3_reset_assert(atcphy);
@@ -2190,12 +2210,18 @@ static int atcphy_dwc3_reset_assert(struct reset_controller_dev *rcdev, unsigned
 
 	atcphy_usb2_power_off(atcphy);
 
+	pm_runtime_put(atcphy->dev);
 	return 0;
 }
 
 static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct apple_atcphy *atcphy = container_of(rcdev, struct apple_atcphy, rcdev);
+	int ret;
+
+	ret = pm_runtime_resume_and_get(atcphy->dev);
+	if (ret < 0)
+		return ret;
 
 	guard(mutex)(&atcphy->lock);
 
@@ -2203,6 +2229,7 @@ static int atcphy_dwc3_reset_deassert(struct reset_controller_dev *rcdev, unsign
 		PIPEHANDLER_AON_GEN_DWC3_FORCE_CLAMP_EN);
 	set32(atcphy->regs.pipehandler + PIPEHANDLER_AON_GEN, PIPEHANDLER_AON_GEN_DWC3_RESET_N);
 
+	pm_runtime_put(atcphy->dev);
 	return 0;
 }
 
@@ -2522,21 +2549,23 @@ static int atcphy_probe(struct platform_device *pdev)
 	atcphy->req_mode = APPLE_ATCPHY_MODE_OFF;
 	atcphy->pipehandler_up = false;
 
-	ret = atcphy_probe_finalize(atcphy);
-	if (ret)
-		return ret;
-
 	/*
-	 * The PHY idles in MODE_OFF; let the ATC power domains shut off
-	 * until the Type-C stack requests a mode.
+	 * Enable runtime PM before registering the typec mux and phys:
+	 * phy_create only arms phy-core runtime PM if the parent already
+	 * has it enabled, and the mux may be used the moment it exists.
+	 * The PHY idles in MODE_OFF afterwards; the ATC power domains may
+	 * shut off until the Type-C stack requests a mode.
 	 */
 	pm_runtime_set_active(dev);
 	ret = devm_pm_runtime_enable(dev);
 	if (ret)
 		return ret;
-	pm_runtime_idle(dev);
+	pm_runtime_get_noresume(dev);
 
-	return 0;
+	ret = atcphy_probe_finalize(atcphy);
+	pm_runtime_put(dev);
+
+	return ret;
 }
 
 /*

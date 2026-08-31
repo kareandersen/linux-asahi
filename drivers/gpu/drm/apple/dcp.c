@@ -394,6 +394,7 @@ static int dcp_dptx_phy_from_source(struct apple_dcp *dcp,
 
 static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 {
+	unsigned long time_left;
 	int ret = 0;
 
 	if (!dcp->phy) {
@@ -439,14 +440,14 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 	dcp->dptxport[port].connected = true;
 
 	mutex_unlock(&dcp->hpd_mutex);
-	ret = wait_for_completion_timeout(&dcp->dptxport[port].linkcfg_completion,
+	time_left = wait_for_completion_timeout(&dcp->dptxport[port].linkcfg_completion,
 				    DPTX_CONNECT_TIMEOUT);
-	if (ret < 0)
-		dev_warn(dcp->dev, "dcp_dptx_connect: port %d link complete failed:%d\n",
-			 port, ret);
+	if (!time_left)
+		dev_warn(dcp->dev, "dcp_dptx_connect: port %d link config timed out\n",
+			 port);
 	else
 		dev_dbg(dcp->dev, "dcp_dptx_connect: waited %d ms for link\n",
-			jiffies_to_msecs(DPTX_CONNECT_TIMEOUT - ret));
+			jiffies_to_msecs(DPTX_CONNECT_TIMEOUT - time_left));
 
 	usleep_range(5, 10);
 
@@ -510,9 +511,18 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port,
 
 	if (dcp->num_dp_phys) {
 		int phy_idx = dcp_dptx_phy_from_source(dcp, source);
+		int active;
 
-		/* ignore events from ports that don't own the route */
-		if (phy_idx < 0 || phy_idx != dcp->active_dp_phy)
+		mutex_lock(&dcp->hpd_mutex);
+		active = dcp->active_dp_phy;
+		mutex_unlock(&dcp->hpd_mutex);
+
+		/*
+		 * Ignore events from ports that don't own the route. An
+		 * unresolvable source is processed normally so that a
+		 * disconnect can never be lost.
+		 */
+		if (phy_idx >= 0 && active >= 0 && phy_idx != active)
 			return 0;
 	}
 
@@ -1363,6 +1373,10 @@ static int dcp_platform_probe(struct platform_device *pdev)
 			return PTR_ERR(dcp->dp2hdmi_pwren);
 
 		ret = of_property_read_u32(dev->of_node, "mux-index", &mux_index);
+		if (ret && dcp->num_dp_phys) {
+			dev_err(dev, "dynamic DP phys require mux-index\n");
+			return -EINVAL;
+		}
 		if (!ret && dcp->num_dp_phys) {
 			unsigned int i;
 
