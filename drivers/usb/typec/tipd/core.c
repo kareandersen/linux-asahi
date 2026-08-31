@@ -1210,7 +1210,7 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 		connector_fwnode = fwnode_find_reference(fwnode, "displayport", 0);
 	if (!IS_ERR_OR_NULL(connector_fwnode)) {
 		cd321x->connector_fwnode = connector_fwnode;
-		cd321x->self_fwnode = fwnode_handle_get(fwnode);
+		cd321x->self_fwnode = fwnode;
 	}
 
 	cd321x->state.alt = NULL;
