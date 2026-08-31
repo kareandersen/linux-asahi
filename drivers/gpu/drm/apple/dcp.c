@@ -392,6 +392,22 @@ static int dcp_dptx_phy_from_source(struct apple_dcp *dcp,
 	return idx;
 }
 
+/* Re-establish the fixed output's crossbar route. Caller holds hpd_mutex. */
+static void dcp_restore_static_xbar(struct apple_dcp *dcp)
+{
+	int ret;
+
+	if (!dcp->xbar || dcp->static_xbar_on)
+		return;
+
+	ret = mux_control_select(dcp->xbar, dcp->mux_index);
+	if (ret)
+		dev_warn(dcp->dev, "failed to restore fixed dp-xbar route: %d\n",
+			 ret);
+	else
+		dcp->static_xbar_on = true;
+}
+
 static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 {
 	unsigned long time_left;
@@ -413,17 +429,27 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 	if (dcp->dptxport[port].connected)
 		goto out_unlock;
 
-	if (dcp->num_dp_phys) {
-		if (phy_idx < 0 || phy_idx >= dcp->num_dp_phys) {
+	if (phy_idx >= 0) {
+		if (phy_idx >= dcp->num_dp_phys) {
 			dev_warn(dcp->dev, "dcp_dptx_connect: no source phy\n");
 			ret = -ENODEV;
 			goto out_unlock;
 		}
+		/*
+		 * Never drive this pipe's dispext input from two crossbars:
+		 * park the fixed output's route while a Type-C PHY uses it.
+		 */
+		if (dcp->static_xbar_on) {
+			mux_control_deselect(dcp->xbar);
+			dcp->static_xbar_on = false;
+		}
+
 		ret = mux_control_try_select(dcp->dp_xbars[phy_idx],
 					     dcp->mux_index);
 		if (ret < 0) {
 			dev_warn(dcp->dev, "dcp_dptx_connect: xbar claim failed: %d\n",
 				 ret);
+			dcp_restore_static_xbar(dcp);
 			goto out_unlock;
 		}
 		dcp->active_dp_phy = phy_idx;
@@ -431,6 +457,19 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 		dcp->dptx_phy = dcp->dp_phy_ids[phy_idx];
 		dev_info(dcp->dev, "dcp_dptx_connect: using atcphy%u\n",
 			 dcp->dptx_phy);
+	} else if (dcp->num_dp_phys) {
+		/*
+		 * Connect on the fixed output of a pipe that also offers
+		 * dynamic PHYs: restore the PHY and firmware PHY index a
+		 * previous dynamic connect overwrote.
+		 */
+		if (!dcp->static_phy) {
+			dev_warn(dcp->dev, "dcp_dptx_connect: no source phy\n");
+			ret = -ENODEV;
+			goto out_unlock;
+		}
+		dcp->phy = dcp->static_phy;
+		dcp->dptx_phy = dcp->static_dptx_phy;
 	}
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
@@ -451,7 +490,11 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 
 	usleep_range(5, 10);
 
-	if (dcp->connector_type == DRM_MODE_CONNECTOR_DisplayPort)
+	/*
+	 * A Type-C display needs HPD forced no matter which pipe it landed
+	 * on; the fixed DP-to-HDMI output keeps its connector-type rule.
+	 */
+	if (phy_idx >= 0 || dcp->connector_type == DRM_MODE_CONNECTOR_DisplayPort)
 		dptxport_set_hpd(dcp->dptxport[port].service, true);
 
 	if (dcp->avep)
@@ -484,6 +527,7 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 	if (dcp->num_dp_phys && dcp->active_dp_phy >= 0) {
 		mux_control_deselect(dcp->dp_xbars[dcp->active_dp_phy]);
 		dcp->active_dp_phy = -1;
+		dcp_restore_static_xbar(dcp);
 	}
 	mutex_unlock(&dcp->hpd_mutex);
 
@@ -1078,6 +1122,12 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 					   &dcp->dptx_phy);
 	of_property_read_u32(dev->of_node, "apple,dptx-die",
 					   &dcp->dptx_die);
+	/*
+	 * Remember the firmware PHY index of the fixed output: a dynamic
+	 * connect overwrites dptx_phy with the Type-C PHY it picked and the
+	 * fixed output has to be able to get its own back.
+	 */
+	dcp->static_dptx_phy = dcp->dptx_phy;
 	if (dcp->index || dcp->dptx_phy || dcp->dptx_die)
 		dev_info(dev, "DCP index:%u dptx target phy: %u dptx die: %u\n",
 			 dcp->index, dcp->dptx_phy, dcp->dptx_die);
@@ -1243,6 +1293,7 @@ static int dcp_platform_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct apple_dcp *dcp;
 	int surf, num_surfs;
+	unsigned int i;
 	u32 surf_en;
 	u32 mux_index;
 
@@ -1274,37 +1325,40 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		return PTR_ERR(dcp->phy);
 	}
 
+	dcp->static_phy = dcp->phy;
 	dcp->active_dp_phy = -1;
-	if (!dcp->phy) {
-		unsigned int i;
 
-		/* dynamic PHY selection: "dp-phy0" ... "dp-phyN" */
-		for (i = 0; i < DCP_MAX_DP_PHYS; i++) {
-			char name[8];
-			struct phy *phy;
-			int id;
+	/*
+	 * Dynamic PHY selection: "dp-phy0" ... "dp-phyN". These may coexist
+	 * with a static "dp-phy": dcpext0 drives the fixed DP-to-HDMI
+	 * converter and can additionally take a Type-C display.
+	 */
+	for (i = 0; i < DCP_MAX_DP_PHYS; i++) {
+		char name[8];
+		struct phy *phy;
+		int id;
 
-			snprintf(name, sizeof(name), "dp-phy%u", i);
-			phy = devm_phy_optional_get(dev, name);
-			if (IS_ERR(phy))
-				return PTR_ERR(phy);
-			if (!phy)
-				break;
+		snprintf(name, sizeof(name), "dp-phy%u", i);
+		phy = devm_phy_optional_get(dev, name);
+		if (IS_ERR(phy))
+			return PTR_ERR(phy);
+		if (!phy)
+			break;
 
-			id = of_alias_get_id(phy->dev.of_node, "atcphy");
-			if (id < 0) {
-				dev_err(dev, "no atcphy alias for %s\n", name);
-				return id;
-			}
-			dcp->dp_phys[i] = phy;
-			dcp->dp_phy_ids[i] = id;
+		id = of_alias_get_id(phy->dev.of_node, "atcphy");
+		if (id < 0) {
+			dev_err(dev, "no atcphy alias for %s\n", name);
+			return id;
 		}
-		dcp->num_dp_phys = i;
-		if (dcp->num_dp_phys) {
+		dcp->dp_phys[i] = phy;
+		dcp->dp_phy_ids[i] = id;
+	}
+	dcp->num_dp_phys = i;
+	if (dcp->num_dp_phys) {
+		if (!dcp->phy)
 			dcp->phy = dcp->dp_phys[0];
-			dev_info(dev, "dynamic DP PHY selection over %u phys\n",
-				 dcp->num_dp_phys);
-		}
+		dev_info(dev, "dynamic DP PHY selection over %u phys\n",
+			 dcp->num_dp_phys);
 	}
 
 	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
@@ -1381,12 +1435,17 @@ static int dcp_platform_probe(struct platform_device *pdev)
 			dev_err(dev, "dynamic DP phys require mux-index\n");
 			return -EINVAL;
 		}
-		if (!ret && dcp->num_dp_phys) {
-			unsigned int i;
+		if (!ret)
+			dcp->mux_index = mux_index;
 
+		/*
+		 * The dispext target is a property of the pipe, so the same
+		 * mux-index applies to the fixed route below and to every
+		 * crossbar claimed for a Type-C source.
+		 */
+		if (!ret && dcp->num_dp_phys) {
 			/* dynamic: one crossbar mux per candidate PHY,
 			 * claimed/released per hotplug event */
-			dcp->mux_index = mux_index;
 			for (i = 0; i < dcp->num_dp_phys; i++) {
 				char name[10];
 
@@ -1398,7 +1457,8 @@ static int dcp_platform_probe(struct platform_device *pdev)
 					return PTR_ERR(dcp->dp_xbars[i]);
 				}
 			}
-		} else if (!ret) {
+		}
+		if (!ret && dcp->static_phy) {
 			dcp->xbar = devm_mux_control_get(dev, "dp-xbar");
 			if (IS_ERR(dcp->xbar)) {
 				dev_err(dev, "Failed to get dp-xbar: %ld\n", PTR_ERR(dcp->xbar));
@@ -1407,6 +1467,8 @@ static int dcp_platform_probe(struct platform_device *pdev)
 			ret = mux_control_select(dcp->xbar, mux_index);
 			if (ret)
 				dev_warn(dev, "mux_control_select failed: %d\n", ret);
+			else
+				dcp->static_xbar_on = true;
 
 			/*
 			 * Switch atcphy to DP-only. should move to a Macbook Pro
