@@ -257,6 +257,19 @@ struct apple_dcp {
 	struct mux_control *xbar;
 	struct typec_mux *typec_mux;
 
+	/*
+	 * Dynamic DP PHY selection: several Type-C ports feed this DCP, the
+	 * PHY and crossbar route are picked per hotplug event. Unused (num
+	 * is 0) when a single static "dp-phy" is given.
+	 */
+#define DCP_MAX_DP_PHYS 3
+	struct phy *dp_phys[DCP_MAX_DP_PHYS];
+	struct mux_control *dp_xbars[DCP_MAX_DP_PHYS];
+	u32 dp_phy_ids[DCP_MAX_DP_PHYS];
+	unsigned int num_dp_phys;
+	int active_dp_phy;
+	unsigned int mux_index;
+
 	struct gpio_desc *hdmi_hpd;
 	struct gpio_desc *hdmi_pwren;
 	struct gpio_desc *dp2hdmi_pwren;

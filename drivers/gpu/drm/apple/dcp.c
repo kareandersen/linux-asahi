@@ -17,6 +17,7 @@
 #include <linux/moduleparam.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
+#include <linux/of_graph.h>
 #include <linux/of_platform.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
@@ -357,7 +358,41 @@ int dcp_get_connector_type(struct platform_device *pdev)
 
 #define DPTX_CONNECT_TIMEOUT msecs_to_jiffies(2000)
 
-static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
+/*
+ * Map the fwnode of a Type-C connector to one of our candidate DP PHYs by
+ * following the connector's SuperSpeed lanes endpoint (port 1) to the
+ * atcphy node it is wired to.
+ */
+static int dcp_dptx_phy_from_source(struct apple_dcp *dcp,
+				    struct fwnode_handle *source)
+{
+	struct device_node *conn, *remote;
+	unsigned int i;
+	int idx = -1;
+
+	if (!source || !dcp->num_dp_phys)
+		return -1;
+
+	conn = to_of_node(source);
+	if (!conn)
+		return -1;
+
+	remote = of_graph_get_remote_node(conn, 1, 0);
+	if (!remote)
+		return -1;
+
+	for (i = 0; i < dcp->num_dp_phys; i++) {
+		if (dcp->dp_phys[i]->dev.of_node == remote) {
+			idx = i;
+			break;
+		}
+	}
+	of_node_put(remote);
+
+	return idx;
+}
+
+static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 {
 	int ret = 0;
 
@@ -376,6 +411,26 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port)
 
 	if (dcp->dptxport[port].connected)
 		goto out_unlock;
+
+	if (dcp->num_dp_phys) {
+		if (phy_idx < 0 || phy_idx >= dcp->num_dp_phys) {
+			dev_warn(dcp->dev, "dcp_dptx_connect: no source phy\n");
+			ret = -ENODEV;
+			goto out_unlock;
+		}
+		ret = mux_control_try_select(dcp->dp_xbars[phy_idx],
+					     dcp->mux_index);
+		if (ret < 0) {
+			dev_warn(dcp->dev, "dcp_dptx_connect: xbar claim failed: %d\n",
+				 ret);
+			goto out_unlock;
+		}
+		dcp->active_dp_phy = phy_idx;
+		dcp->phy = dcp->dp_phys[phy_idx];
+		dcp->dptx_phy = dcp->dp_phy_ids[phy_idx];
+		dev_info(dcp->dev, "dcp_dptx_connect: using atcphy%u\n",
+			 dcp->dptx_phy);
+	}
 
 	reinit_completion(&dcp->dptxport[port].linkcfg_completion);
 	dcp->dptxport[port].atcphy = dcp->phy;
@@ -425,20 +480,41 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 		dptxport_release_display(dcp->dptxport[port].service);
 		dcp->dptxport[port].connected = false;
 	}
+	if (dcp->num_dp_phys && dcp->active_dp_phy >= 0) {
+		mux_control_deselect(dcp->dp_xbars[dcp->active_dp_phy]);
+		dcp->active_dp_phy = -1;
+	}
 	mutex_unlock(&dcp->hpd_mutex);
 
 	return 0;
 }
 
-int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port)
+int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port,
+			 struct fwnode_handle *source)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	return dcp_dptx_connect(dcp, port);
+	int phy_idx = dcp_dptx_phy_from_source(dcp, source);
+
+	if (dcp->num_dp_phys && phy_idx < 0) {
+		dev_warn(dcp->dev, "oob connect from unknown source, ignored\n");
+		return -ENODEV;
+	}
+
+	return dcp_dptx_connect(dcp, port, phy_idx);
 }
 
-int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port)
+int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port,
+			    struct fwnode_handle *source)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+
+	if (dcp->num_dp_phys) {
+		int phy_idx = dcp_dptx_phy_from_source(dcp, source);
+
+		/* ignore events from ports that don't own the route */
+		if (phy_idx < 0 || phy_idx != dcp->active_dp_phy)
+			return 0;
+	}
 
 	disconnected_hpd_event(dcp->connector);
 
@@ -471,7 +547,7 @@ static irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 	}
 
 	if (connected)
-		dcp_dptx_connect(dcp, 0);
+		dcp_dptx_connect(dcp, 0, -1);
 
 	return IRQ_HANDLED;
 }
@@ -550,7 +626,7 @@ int dcp_start(struct platform_device *pdev)
 
 			// necessary on j473/j474 but not on j314c
 			if (connected)
-				dcp_dptx_connect(dcp, 0);
+				dcp_dptx_connect(dcp, 0, -1);
 #endif
 		}
 	} else if (dcp->phy) {
@@ -595,7 +671,7 @@ static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
 		if (connected)
-			dcp_dptx_connect(dcp, 0);
+			dcp_dptx_connect(dcp, 0, -1);
 		else
 			_dcp_poweroff(dcp);
 	}
@@ -655,7 +731,7 @@ void dcp_poweron(struct platform_device *pdev)
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
 		if (connected)
-			dcp_dptx_connect(dcp, 0);
+			dcp_dptx_connect(dcp, 0, -1);
 	}
 
 	switch (dcp->fw_compat) {
@@ -1188,6 +1264,39 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		return PTR_ERR(dcp->phy);
 	}
 
+	dcp->active_dp_phy = -1;
+	if (!dcp->phy) {
+		unsigned int i;
+
+		/* dynamic PHY selection: "dp-phy0" ... "dp-phyN" */
+		for (i = 0; i < DCP_MAX_DP_PHYS; i++) {
+			char name[8];
+			struct phy *phy;
+			int id;
+
+			snprintf(name, sizeof(name), "dp-phy%u", i);
+			phy = devm_phy_optional_get(dev, name);
+			if (IS_ERR(phy))
+				return PTR_ERR(phy);
+			if (!phy)
+				break;
+
+			id = of_alias_get_id(phy->dev.of_node, "atcphy");
+			if (id < 0) {
+				dev_err(dev, "no atcphy alias for %s\n", name);
+				return id;
+			}
+			dcp->dp_phys[i] = phy;
+			dcp->dp_phy_ids[i] = id;
+		}
+		dcp->num_dp_phys = i;
+		if (dcp->num_dp_phys) {
+			dcp->phy = dcp->dp_phys[0];
+			dev_info(dev, "dynamic DP PHY selection over %u phys\n",
+				 dcp->num_dp_phys);
+		}
+	}
+
 	bitmap_zero(dcp->iomfb_surfaces, DCP_MAX_PLANES);
 	num_surfs = of_property_count_elems_of_size(dev->of_node,
 						    "apple,iomfb-surfaces",
@@ -1254,7 +1363,24 @@ static int dcp_platform_probe(struct platform_device *pdev)
 			return PTR_ERR(dcp->dp2hdmi_pwren);
 
 		ret = of_property_read_u32(dev->of_node, "mux-index", &mux_index);
-		if (!ret) {
+		if (!ret && dcp->num_dp_phys) {
+			unsigned int i;
+
+			/* dynamic: one crossbar mux per candidate PHY,
+			 * claimed/released per hotplug event */
+			dcp->mux_index = mux_index;
+			for (i = 0; i < dcp->num_dp_phys; i++) {
+				char name[10];
+
+				snprintf(name, sizeof(name), "dp-xbar%u", i);
+				dcp->dp_xbars[i] = devm_mux_control_get(dev, name);
+				if (IS_ERR(dcp->dp_xbars[i])) {
+					dev_err(dev, "Failed to get %s: %ld\n",
+						name, PTR_ERR(dcp->dp_xbars[i]));
+					return PTR_ERR(dcp->dp_xbars[i]);
+				}
+			}
+		} else if (!ret) {
 			dcp->xbar = devm_mux_control_get(dev, "dp-xbar");
 			if (IS_ERR(dcp->xbar)) {
 				dev_err(dev, "Failed to get dp-xbar: %ld\n", PTR_ERR(dcp->xbar));
