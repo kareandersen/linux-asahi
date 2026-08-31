@@ -258,9 +258,18 @@ struct apple_dcp {
 	struct typec_mux *typec_mux;
 
 	/*
+	 * Fixed output of this pipe, from a static "dp-phy". On dcpext0 this
+	 * is the DP-to-HDMI converter; NULL on a pure Type-C pipe.
+	 */
+	struct phy *static_phy;
+	u32 static_dptx_phy;
+	/* the fixed output's crossbar route is up (guarded by hpd_mutex) */
+	bool static_xbar_on;
+
+	/*
 	 * Dynamic DP PHY selection: several Type-C ports feed this DCP, the
 	 * PHY and crossbar route are picked per hotplug event. Unused (num
-	 * is 0) when a single static "dp-phy" is given.
+	 * is 0) when only a static "dp-phy" is given.
 	 */
 #define DCP_MAX_DP_PHYS 3
 	struct phy *dp_phys[DCP_MAX_DP_PHYS];
