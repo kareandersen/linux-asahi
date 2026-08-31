@@ -359,6 +359,28 @@ int dcp_get_connector_type(struct platform_device *pdev)
 #define DPTX_CONNECT_TIMEOUT msecs_to_jiffies(2000)
 
 /*
+ * Display pipe pool.
+ *
+ * t600x has two external display pipes (dcpext0 and dcpext1) but three
+ * Type-C ports plus the built-in HDMI, so the pipe a Type-C display gets
+ * cannot be a property of the device tree. Every dcp instance with dynamic
+ * DP PHYs registers here; an out-of-band hotplug arriving at any of the
+ * connectors is arbitrated over the whole pool instead of being handled by
+ * the instance the Type-C connector happens to point at in DT.
+ *
+ * Instances without a fixed output (dcpext1) are kept at the head of the
+ * list and handed out first. An instance that also drives a fixed output
+ * (dcpext0, the DP-to-HDMI converter) goes to the tail and is only lent
+ * out while that output is idle: HDMI keeps absolute priority.
+ *
+ * @dcp_pool_lock serializes arbitration and protects ->pool_node and
+ * ->pool_source of every member. It nests outside the per-instance
+ * hpd_mutex and is never held across a connect or disconnect.
+ */
+static LIST_HEAD(dcp_pool);
+static DEFINE_MUTEX(dcp_pool_lock);
+
+/*
  * Map the fwnode of a Type-C connector to one of our candidate DP PHYs by
  * following the connector's SuperSpeed lanes endpoint (port 1) to the
  * atcphy node it is wired to.
@@ -390,6 +412,181 @@ static int dcp_dptx_phy_from_source(struct apple_dcp *dcp,
 	of_node_put(remote);
 
 	return idx;
+}
+
+/* true while this pipe is lent out to a Type-C source */
+static bool dcp_pool_is_lent(struct apple_dcp *dcp)
+{
+	bool lent;
+
+	if (!dcp->num_dp_phys)
+		return false;
+
+	mutex_lock(&dcp_pool_lock);
+	lent = dcp->pool_source != NULL;
+	mutex_unlock(&dcp_pool_lock);
+
+	return lent;
+}
+
+/*
+ * Is the fixed output of this pipe (the DP-to-HDMI converter) in use? Only
+ * meaningful for a pool member which has one; such a pipe must not be lent
+ * out while HDMI is plugged in.
+ */
+static bool dcp_pool_fixed_output_busy(struct apple_dcp *dcp)
+{
+	bool busy;
+
+	if (!dcp->static_phy)
+		return false;
+
+	/* No HPD line to ask: assume the fixed output owns the pipe. */
+	if (!dcp->hdmi_hpd)
+		return true;
+
+	busy = gpiod_get_value_cansleep(dcp->hdmi_hpd);
+
+	/*
+	 * Also catch a connection already established through the fixed
+	 * path (active_dp_phy < 0) before HPD settled.
+	 */
+	mutex_lock(&dcp->hpd_mutex);
+	busy |= dcp->dptxport[0].connected && dcp->active_dp_phy < 0;
+	mutex_unlock(&dcp->hpd_mutex);
+
+	return busy;
+}
+
+/*
+ * Pick and claim a pipe for @source. Returns the owning instance with the
+ * PHY index to use in @phy_idx, or an ERR_PTR: -ENODEV if no pipe can
+ * reach the source at all, -EBUSY if every pipe that can is taken.
+ *
+ * A source that already owns a pipe keeps it, which makes repeated connect
+ * events idempotent and guarantees that the matching disconnect finds the
+ * same pipe. Because each Type-C connector maps to exactly one atcphy, and
+ * a source is claimed by at most one pipe, two pipes can never end up
+ * driving the same PHY.
+ */
+static struct apple_dcp *dcp_pool_claim(struct fwnode_handle *source,
+					int *phy_idx)
+{
+	struct apple_dcp *dcp, *found = NULL;
+	bool reachable = false;
+	int idx = -1;
+
+	/* Without a source there is nothing to arbitrate on. */
+	if (!source)
+		return ERR_PTR(-ENODEV);
+
+	mutex_lock(&dcp_pool_lock);
+
+	list_for_each_entry(dcp, &dcp_pool, pool_node) {
+		if (dcp->pool_source != source)
+			continue;
+		found = dcp;
+		idx = dcp_dptx_phy_from_source(dcp, source);
+		goto out;
+	}
+
+	list_for_each_entry(dcp, &dcp_pool, pool_node) {
+		int i = dcp_dptx_phy_from_source(dcp, source);
+
+		if (i < 0)
+			continue;
+		reachable = true;
+
+		if (dcp->pool_source || dcp_pool_fixed_output_busy(dcp))
+			continue;
+
+		dcp->pool_source = fwnode_handle_get(source);
+		found = dcp;
+		idx = i;
+		break;
+	}
+
+out:
+	mutex_unlock(&dcp_pool_lock);
+
+	if (!found)
+		return ERR_PTR(reachable ? -EBUSY : -ENODEV);
+	if (idx < 0)
+		return ERR_PTR(-ENODEV);
+
+	*phy_idx = idx;
+	return found;
+}
+
+/* Return the pipe currently lent to @source, or NULL. */
+static struct apple_dcp *dcp_pool_owner(struct fwnode_handle *source)
+{
+	struct apple_dcp *dcp, *owner = NULL;
+
+	if (!source)
+		return NULL;
+
+	mutex_lock(&dcp_pool_lock);
+	list_for_each_entry(dcp, &dcp_pool, pool_node) {
+		if (dcp->pool_source == source) {
+			owner = dcp;
+			break;
+		}
+	}
+	mutex_unlock(&dcp_pool_lock);
+
+	return owner;
+}
+
+/*
+ * Give @dcp back to the pool if @source still owns it. A NULL @source
+ * releases whatever the pipe holds. Returns true if a claim was dropped.
+ */
+static bool dcp_pool_release(struct apple_dcp *dcp, struct fwnode_handle *source)
+{
+	struct fwnode_handle *released = NULL;
+
+	if (!dcp->num_dp_phys)
+		return false;
+
+	mutex_lock(&dcp_pool_lock);
+	if (dcp->pool_source && (!source || dcp->pool_source == source)) {
+		released = dcp->pool_source;
+		dcp->pool_source = NULL;
+	}
+	mutex_unlock(&dcp_pool_lock);
+
+	fwnode_handle_put(released);
+
+	return released != NULL;
+}
+
+static void dcp_pool_del(void *data)
+{
+	struct apple_dcp *dcp = data;
+
+	dcp_pool_release(dcp, NULL);
+
+	mutex_lock(&dcp_pool_lock);
+	list_del(&dcp->pool_node);
+	mutex_unlock(&dcp_pool_lock);
+}
+
+static int dcp_pool_add(struct apple_dcp *dcp)
+{
+	mutex_lock(&dcp_pool_lock);
+	/*
+	 * Priority order: pipes without a fixed output first, the HDMI pipe
+	 * last, so a Type-C display only lands on it when nothing else is
+	 * free.
+	 */
+	if (dcp->static_phy)
+		list_add_tail(&dcp->pool_node, &dcp_pool);
+	else
+		list_add(&dcp->pool_node, &dcp_pool);
+	mutex_unlock(&dcp_pool_lock);
+
+	return devm_add_action_or_reset(dcp->dev, dcp_pool_del, dcp);
 }
 
 /* Re-establish the fixed output's crossbar route. Caller holds hpd_mutex. */
@@ -438,6 +635,8 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 		/*
 		 * Never drive this pipe's dispext input from two crossbars:
 		 * park the fixed output's route while a Type-C PHY uses it.
+		 * Safe because the pool only lends the pipe out while the
+		 * fixed output is idle.
 		 */
 		if (dcp->static_xbar_on) {
 			mux_control_deselect(dcp->xbar);
@@ -459,9 +658,9 @@ static int dcp_dptx_connect(struct apple_dcp *dcp, u32 port, int phy_idx)
 			 dcp->dptx_phy);
 	} else if (dcp->num_dp_phys) {
 		/*
-		 * Connect on the fixed output of a pipe that also offers
-		 * dynamic PHYs: restore the PHY and firmware PHY index a
-		 * previous dynamic connect overwrote.
+		 * Connect on the fixed output of a pipe that is also a pool
+		 * member: restore the PHY and firmware PHY index a previous
+		 * dynamic connect overwrote.
 		 */
 		if (!dcp->static_phy) {
 			dev_warn(dcp->dev, "dcp_dptx_connect: no source phy\n");
@@ -537,37 +736,58 @@ static int dcp_dptx_disconnect(struct apple_dcp *dcp, u32 port)
 int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port,
 			 struct fwnode_handle *source)
 {
-	struct apple_dcp *dcp = platform_get_drvdata(pdev);
-	int phy_idx = dcp_dptx_phy_from_source(dcp, source);
+	struct apple_dcp *entry = platform_get_drvdata(pdev);
+	struct apple_dcp *dcp;
+	int phy_idx, ret;
 
-	if (dcp->num_dp_phys && phy_idx < 0) {
-		dev_warn(dcp->dev, "oob connect from unknown source, ignored\n");
-		return -ENODEV;
+	if (!entry->num_dp_phys)
+		return dcp_dptx_connect(entry, port, -1);
+
+	dcp = dcp_pool_claim(source, &phy_idx);
+	if (IS_ERR(dcp)) {
+		if (PTR_ERR(dcp) == -EBUSY)
+			dev_warn(entry->dev,
+				 "no free display pipe for %pfwP: both external pipes are in use (max 2 external displays)\n",
+				 source);
+		else
+			dev_warn(entry->dev,
+				 "oob connect from unknown source, ignored\n");
+		return PTR_ERR(dcp);
 	}
 
-	return dcp_dptx_connect(dcp, port, phy_idx);
+	if (dcp != entry)
+		dev_info(entry->dev, "handing %pfwP over to %s\n", source,
+			 dev_name(dcp->dev));
+
+	ret = dcp_dptx_connect(dcp, port, phy_idx);
+	if (ret)
+		dcp_pool_release(dcp, source);
+
+	return ret;
 }
 
 int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port,
 			    struct fwnode_handle *source)
 {
-	struct apple_dcp *dcp = platform_get_drvdata(pdev);
+	struct apple_dcp *entry = platform_get_drvdata(pdev);
+	struct apple_dcp *dcp = entry;
+	int ret;
 
-	if (dcp->num_dp_phys) {
-		int phy_idx = dcp_dptx_phy_from_source(dcp, source);
-		int active;
+	if (entry->num_dp_phys) {
+		struct apple_dcp *owner = dcp_pool_owner(source);
 
-		mutex_lock(&dcp->hpd_mutex);
-		active = dcp->active_dp_phy;
-		mutex_unlock(&dcp->hpd_mutex);
-
-		/*
-		 * Ignore events from ports that don't own the route. An
-		 * unresolvable source is processed normally so that a
-		 * disconnect can never be lost.
-		 */
-		if (phy_idx >= 0 && active >= 0 && phy_idx != active)
+		if (owner) {
+			dcp = owner;
+		} else if (dcp_dptx_phy_from_source(entry, source) >= 0) {
+			/*
+			 * A source we can resolve but which holds no pipe:
+			 * either it never got one or it was already released.
+			 * Nothing to tear down. An unresolvable source falls
+			 * through and is processed on the pipe the event
+			 * arrived at, so a disconnect can never be lost.
+			 */
 			return 0;
+		}
 	}
 
 	disconnected_hpd_event(dcp->connector);
@@ -578,7 +798,20 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port,
 	if (dcp->dptxport[port].enabled)
 		dptxport_set_hpd(dcp->dptxport[port].service, false);
 
-	return dcp_dptx_disconnect(dcp, port);
+	ret = dcp_dptx_disconnect(dcp, port);
+
+	/* Only give the pipe back once it is actually torn down. */
+	if (dcp_pool_release(dcp, source) && dcp->static_phy && dcp->hdmi_hpd &&
+	    gpiod_get_value_cansleep(dcp->hdmi_hpd)) {
+		/*
+		 * HDMI was plugged in while this pipe was lent out, so its
+		 * HPD edge was refused. Pick it up now that the pipe is free.
+		 */
+		dev_info(dcp->dev, "pipe released, taking over pending HDMI connect\n");
+		dcp_dptx_connect(dcp, port, -1);
+	}
+
+	return ret;
 }
 
 static irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
@@ -600,8 +833,20 @@ static irqreturn_t dcp_dp2hdmi_hpd(int irq, void *data)
 		dev_info(dcp->dev, "DP2HDMI HPD irq, 500ms debounce: connected:%d\n", connected);
 	}
 
-	if (connected)
-		dcp_dptx_connect(dcp, 0, -1);
+	if (!connected)
+		return IRQ_HANDLED;
+
+	/*
+	 * HDMI has priority on this pipe, but v1 does not steal it back from
+	 * a Type-C display that is already using it.
+	 */
+	if (dcp_pool_is_lent(dcp)) {
+		dev_warn(dcp->dev,
+			 "HDMI connected but this pipe drives a Type-C display; unplug it to use HDMI\n");
+		return IRQ_HANDLED;
+	}
+
+	dcp_dptx_connect(dcp, 0, -1);
 
 	return IRQ_HANDLED;
 }
@@ -720,7 +965,7 @@ static void _dcp_poweroff(struct apple_dcp *dcp)
 static int dcp_enable_dp2hdmi_hpd(struct apple_dcp *dcp)
 {
 	// check HPD state before enabling the edge triggered IRQ
-	if (dcp->hdmi_hpd) {
+	if (dcp->hdmi_hpd && !dcp_pool_is_lent(dcp)) {
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
@@ -780,7 +1025,7 @@ void dcp_poweron(struct platform_device *pdev)
 {
 	struct apple_dcp *dcp = platform_get_drvdata(pdev);
 
-	if (dcp->hdmi_hpd) {
+	if (dcp->hdmi_hpd && !dcp_pool_is_lent(dcp)) {
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 		dev_info(dcp->dev, "%s: DP2HDMI HPD connected:%d\n", __func__, connected);
 
@@ -813,7 +1058,12 @@ void dcp_poweroff(struct platform_device *pdev)
 
 	_dcp_poweroff(dcp);
 
-	if (dcp->hdmi_hpd) {
+	/*
+	 * While the pipe is lent to a Type-C display the HDMI HPD line says
+	 * nothing about it; tearing the link down here would kill a working
+	 * display. The oob disconnect handles that case.
+	 */
+	if (dcp->hdmi_hpd && !dcp_pool_is_lent(dcp)) {
 		bool connected = gpiod_get_value_cansleep(dcp->hdmi_hpd);
 		if (!connected) {
 			disconnected_hpd_event(dcp->connector);
@@ -1331,7 +1581,7 @@ static int dcp_platform_probe(struct platform_device *pdev)
 	/*
 	 * Dynamic PHY selection: "dp-phy0" ... "dp-phyN". These may coexist
 	 * with a static "dp-phy": dcpext0 drives the fixed DP-to-HDMI
-	 * converter and can additionally take a Type-C display.
+	 * converter and joins the Type-C pipe pool as the fallback pipe.
 	 */
 	for (i = 0; i < DCP_MAX_DP_PHYS; i++) {
 		char name[8];
@@ -1489,6 +1739,13 @@ static int dcp_platform_probe(struct platform_device *pdev)
 		}
 	}
 
+	if (dcp->num_dp_phys) {
+		int ret = dcp_pool_add(dcp);
+
+		if (ret)
+			return ret;
+	}
+
 	return component_add(&pdev->dev, &dcp_comp_ops);
 }
 
@@ -1511,8 +1768,16 @@ static int dcp_platform_suspend(struct device *dev)
 
 	if (dcp->hdmi_hpd_irq) {
 		disable_irq(dcp->hdmi_hpd_irq);
-		disconnected_hpd_event(dcp->connector);
-		dcp_dptx_disconnect(dcp, 0);
+		/*
+		 * A pipe lent to a Type-C display suspends like a pure
+		 * Type-C pipe: the crossbar route and the pool claim are
+		 * kept so that resume restores the link and a disconnect
+		 * arriving later still finds its owner.
+		 */
+		if (!dcp_pool_is_lent(dcp)) {
+			disconnected_hpd_event(dcp->connector);
+			dcp_dptx_disconnect(dcp, 0);
+		}
 	}
 	/*
 	 * Set the device as a wakeup device, which forces its power
