@@ -377,6 +377,7 @@ int dcp_get_connector_type(struct platform_device *pdev)
  * ->pool_source of every member. It nests outside the per-instance
  * hpd_mutex and is never held across a connect or disconnect.
  */
+#define DCP_POOL_MAX_PIPES 4
 static LIST_HEAD(dcp_pool);
 static DEFINE_MUTEX(dcp_pool_lock);
 
@@ -433,11 +434,20 @@ static bool dcp_pool_is_lent(struct apple_dcp *dcp)
  * Is the fixed output of this pipe (the DP-to-HDMI converter) in use? Only
  * meaningful for a pool member which has one; such a pipe must not be lent
  * out while HDMI is plugged in.
+ *
+ * The HPD line is the only thing asked. Every connect on the fixed path
+ * happens after that line has read high, so it covers an established HDMI
+ * link as well, and unlike dptxport[].connected it also drops back to
+ * false when the cable is pulled: that flag survives a falling HPD edge
+ * (dcp_dp2hdmi_hpd() ignores it) and is only cleared through
+ * dcp_poweroff(), which never runs if the CRTC was never enabled.
+ *
+ * Asking the pipe state instead would also mean taking its hpd_mutex under
+ * dcp_pool_lock, which dcp_dptx_connect() holds across firmware calls with
+ * second-scale timeouts.
  */
 static bool dcp_pool_fixed_output_busy(struct apple_dcp *dcp)
 {
-	bool busy;
-
 	if (!dcp->static_phy)
 		return false;
 
@@ -445,17 +455,7 @@ static bool dcp_pool_fixed_output_busy(struct apple_dcp *dcp)
 	if (!dcp->hdmi_hpd)
 		return true;
 
-	busy = gpiod_get_value_cansleep(dcp->hdmi_hpd);
-
-	/*
-	 * Also catch a connection already established through the fixed
-	 * path (active_dp_phy < 0) before HPD settled.
-	 */
-	mutex_lock(&dcp->hpd_mutex);
-	busy |= dcp->dptxport[0].connected && dcp->active_dp_phy < 0;
-	mutex_unlock(&dcp->hpd_mutex);
-
-	return busy;
+	return gpiod_get_value_cansleep(dcp->hdmi_hpd);
 }
 
 /*
@@ -468,13 +468,20 @@ static bool dcp_pool_fixed_output_busy(struct apple_dcp *dcp)
  * same pipe. Because each Type-C connector maps to exactly one atcphy, and
  * a source is claimed by at most one pipe, two pipes can never end up
  * driving the same PHY.
+ *
+ * @claimed tells the caller whether this call created the claim, so that a
+ * failed connect only releases a pipe it took itself and never one that
+ * already carried a working display.
  */
 static struct apple_dcp *dcp_pool_claim(struct fwnode_handle *source,
-					int *phy_idx)
+					int *phy_idx, bool *claimed)
 {
+	struct fwnode_handle *stale = NULL;
 	struct apple_dcp *dcp, *found = NULL;
 	bool reachable = false;
 	int idx = -1;
+
+	*claimed = false;
 
 	/* Without a source there is nothing to arbitrate on. */
 	if (!source)
@@ -485,8 +492,18 @@ static struct apple_dcp *dcp_pool_claim(struct fwnode_handle *source,
 	list_for_each_entry(dcp, &dcp_pool, pool_node) {
 		if (dcp->pool_source != source)
 			continue;
-		found = dcp;
 		idx = dcp_dptx_phy_from_source(dcp, source);
+		if (idx < 0) {
+			/*
+			 * The owner can no longer resolve the source. Drop
+			 * the claim instead of returning an error with the
+			 * pipe and the fwnode reference still held.
+			 */
+			stale = dcp->pool_source;
+			dcp->pool_source = NULL;
+		} else {
+			found = dcp;
+		}
 		goto out;
 	}
 
@@ -503,16 +520,17 @@ static struct apple_dcp *dcp_pool_claim(struct fwnode_handle *source,
 		dcp->pool_source = fwnode_handle_get(source);
 		found = dcp;
 		idx = i;
+		*claimed = true;
 		break;
 	}
 
 out:
 	mutex_unlock(&dcp_pool_lock);
 
+	fwnode_handle_put(stale);
+
 	if (!found)
 		return ERR_PTR(reachable ? -EBUSY : -ENODEV);
-	if (idx < 0)
-		return ERR_PTR(-ENODEV);
 
 	*phy_idx = idx;
 	return found;
@@ -536,6 +554,43 @@ static struct apple_dcp *dcp_pool_owner(struct fwnode_handle *source)
 	mutex_unlock(&dcp_pool_lock);
 
 	return owner;
+}
+
+/*
+ * The pool pipe that currently has a link up, or NULL. Used to aim an
+ * event which carries no usable source at something better than "whichever
+ * instance the event arrived at".
+ *
+ * The membership snapshot is taken under dcp_pool_lock and the per-pipe
+ * state is read after dropping it: hpd_mutex must never be taken under
+ * dcp_pool_lock.
+ */
+static struct apple_dcp *dcp_pool_connected_pipe(void)
+{
+	struct apple_dcp *pipes[DCP_POOL_MAX_PIPES];
+	struct apple_dcp *dcp;
+	unsigned int n = 0, i;
+
+	mutex_lock(&dcp_pool_lock);
+	list_for_each_entry(dcp, &dcp_pool, pool_node) {
+		if (n == ARRAY_SIZE(pipes))
+			break;
+		pipes[n++] = dcp;
+	}
+	mutex_unlock(&dcp_pool_lock);
+
+	for (i = 0; i < n; i++) {
+		bool connected;
+
+		mutex_lock(&pipes[i]->hpd_mutex);
+		connected = pipes[i]->dptxport[0].connected;
+		mutex_unlock(&pipes[i]->hpd_mutex);
+
+		if (connected)
+			return pipes[i];
+	}
+
+	return NULL;
 }
 
 /*
@@ -738,16 +793,17 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port,
 {
 	struct apple_dcp *entry = platform_get_drvdata(pdev);
 	struct apple_dcp *dcp;
+	bool claimed;
 	int phy_idx, ret;
 
 	if (!entry->num_dp_phys)
 		return dcp_dptx_connect(entry, port, -1);
 
-	dcp = dcp_pool_claim(source, &phy_idx);
+	dcp = dcp_pool_claim(source, &phy_idx, &claimed);
 	if (IS_ERR(dcp)) {
 		if (PTR_ERR(dcp) == -EBUSY)
 			dev_warn(entry->dev,
-				 "no free display pipe for %pfwP: both external pipes are in use (max 2 external displays)\n",
+				 "no free display pipe for %pfwP: both external pipes are in use (max 2 external displays), replug to retry\n",
 				 source);
 		else
 			dev_warn(entry->dev,
@@ -760,7 +816,11 @@ int dcp_dptx_connect_oob(struct platform_device *pdev, u32 port,
 			 dev_name(dcp->dev));
 
 	ret = dcp_dptx_connect(dcp, port, phy_idx);
-	if (ret)
+	/*
+	 * Only hand back a pipe this call took. A failed re-connect for a
+	 * source that already owned one must not release a live display.
+	 */
+	if (ret && claimed)
 		dcp_pool_release(dcp, source);
 
 	return ret;
@@ -782,11 +842,20 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port,
 			/*
 			 * A source we can resolve but which holds no pipe:
 			 * either it never got one or it was already released.
-			 * Nothing to tear down. An unresolvable source falls
-			 * through and is processed on the pipe the event
-			 * arrived at, so a disconnect can never be lost.
+			 * Nothing to tear down.
 			 */
 			return 0;
+		} else {
+			/*
+			 * No usable source. Tearing down the pipe the event
+			 * happened to arrive at would kill an unrelated
+			 * display and leave a claimed-but-disconnected pipe
+			 * behind, so aim at whichever pool pipe has a link
+			 * up - and do nothing if none has.
+			 */
+			dcp = dcp_pool_connected_pipe();
+			if (!dcp)
+				return 0;
 		}
 	}
 
@@ -808,7 +877,7 @@ int dcp_dptx_disconnect_oob(struct platform_device *pdev, u32 port,
 		 * HPD edge was refused. Pick it up now that the pipe is free.
 		 */
 		dev_info(dcp->dev, "pipe released, taking over pending HDMI connect\n");
-		dcp_dptx_connect(dcp, port, -1);
+		dcp_dptx_connect(dcp, 0, -1);
 	}
 
 	return ret;
@@ -1381,7 +1450,6 @@ static int dcp_comp_bind(struct device *dev, struct device *main, void *data)
 	if (dcp->index || dcp->dptx_phy || dcp->dptx_die)
 		dev_info(dev, "DCP index:%u dptx target phy: %u dptx die: %u\n",
 			 dcp->index, dcp->dptx_phy, dcp->dptx_die);
-	mutex_init(&dcp->hpd_mutex);
 
 	if (!show_notch)
 		ret = of_property_read_u32(dev->of_node, "apple,notch-height",
@@ -1566,6 +1634,12 @@ static int dcp_platform_probe(struct platform_device *pdev)
 	dcp->fw_compat = fw_compat;
 	dcp->dev = dev;
 	dcp->hw = *(struct apple_dcp_hw_data *)of_device_get_match_data(dev);
+	/*
+	 * Initialized here rather than in the component bind: the pool
+	 * publishes this instance at the end of probe and arbitration for
+	 * another port may reach into it before it is ever bound.
+	 */
+	mutex_init(&dcp->hpd_mutex);
 
 	platform_set_drvdata(pdev, dcp);
 
