@@ -34,6 +34,7 @@
 #include <linux/of_device.h>
 #include <linux/phy/phy.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 #include <linux/platform_device.h>
 #include <linux/reset-controller.h>
 #include <linux/soc/apple/tunable.h>
@@ -2269,12 +2270,12 @@ static int atcphy_probe_switch(struct apple_atcphy *atcphy)
 	return devm_add_action_or_reset(atcphy->dev, atcphy_typec_switch_unregister, sw);
 }
 
-static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+static int __atcphy_mux_set(struct apple_atcphy *atcphy,
+			    struct typec_mux_state *state)
 {
-	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
 	enum atcphy_mode target_mode;
 
-	guard(mutex)(&atcphy->lock);
+	lockdep_assert_held(&atcphy->lock);
 
 	if (state->mode == TYPEC_STATE_SAFE) {
 		target_mode = APPLE_ATCPHY_MODE_OFF;
@@ -2338,6 +2339,37 @@ static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *sta
 	 */
 	WARN_ON_ONCE(atcphy->pipehandler_up);
 	return atcphy_configure(atcphy, target_mode);
+}
+
+/*
+ * Runtime PM wrapper: the PHY counts as busy while in any mode other than
+ * MODE_OFF, so an unconnected port lets its ATC power domains shut off.
+ * The runtime PM reference is taken before the lock; the runtime resume
+ * callback takes the lock itself.
+ */
+static int atcphy_mux_set(struct typec_mux_dev *mux, struct typec_mux_state *state)
+{
+	struct apple_atcphy *atcphy = typec_mux_get_drvdata(mux);
+	bool was_off, now_off;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(atcphy->dev);
+	if (ret < 0)
+		return ret;
+
+	mutex_lock(&atcphy->lock);
+	was_off = atcphy->mode == APPLE_ATCPHY_MODE_OFF;
+	ret = __atcphy_mux_set(atcphy, state);
+	now_off = atcphy->mode == APPLE_ATCPHY_MODE_OFF;
+	mutex_unlock(&atcphy->lock);
+
+	if (was_off && !now_off)
+		pm_runtime_get_noresume(atcphy->dev);
+	else if (!was_off && now_off)
+		pm_runtime_put_noidle(atcphy->dev);
+	pm_runtime_put(atcphy->dev);
+
+	return ret;
 }
 
 static void atcphy_typec_mux_unregister(void *data)
@@ -2490,7 +2522,21 @@ static int atcphy_probe(struct platform_device *pdev)
 	atcphy->req_mode = APPLE_ATCPHY_MODE_OFF;
 	atcphy->pipehandler_up = false;
 
-	return atcphy_probe_finalize(atcphy);
+	ret = atcphy_probe_finalize(atcphy);
+	if (ret)
+		return ret;
+
+	/*
+	 * The PHY idles in MODE_OFF; let the ATC power domains shut off
+	 * until the Type-C stack requests a mode.
+	 */
+	pm_runtime_set_active(dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
+	pm_runtime_idle(dev);
+
+	return 0;
 }
 
 /*
@@ -2498,10 +2544,42 @@ static int atcphy_probe(struct platform_device *pdev)
  * controller (whose interrupt stays enabled until suspend_device_irqs())
  * can race with the teardown or clobber req_mode before the replay.
  */
+/* call with atcphy->lock held; re-establishes the probe-time baseline */
+static void atcphy_rebuild_baseline(struct apple_atcphy *atcphy)
+{
+	atcphy_usb2_power_off(atcphy);
+	atcphy_power_off(atcphy);
+	atcphy_setup_pipehandler(atcphy);
+	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+}
+
+static int atcphy_runtime_resume(struct device *dev)
+{
+	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
+
+	guard(mutex)(&atcphy->lock);
+
+	/*
+	 * The power domain may have been shut off while the PHY idled in
+	 * MODE_OFF; rebuild the probe-time baseline. Whoever triggered the
+	 * resume performs any mode configuration afterwards.
+	 */
+	atcphy_rebuild_baseline(atcphy);
+
+	return 0;
+}
+
 static int atcphy_suspend_noirq(struct device *dev)
 {
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 	int ret;
+
+	/*
+	 * A runtime-suspended PHY is already off and its domain may be
+	 * powered down; don't touch the hardware.
+	 */
+	if (pm_runtime_status_suspended(dev))
+		return 0;
 
 	guard(mutex)(&atcphy->lock);
 
@@ -2540,6 +2618,13 @@ static int atcphy_resume_noirq(struct device *dev)
 	struct apple_atcphy *atcphy = dev_get_drvdata(dev);
 	int ret;
 
+	/*
+	 * A runtime-suspended PHY has nothing to replay; the baseline is
+	 * rebuilt in runtime resume on first use instead.
+	 */
+	if (pm_runtime_status_suspended(dev))
+		return 0;
+
 	guard(mutex)(&atcphy->lock);
 
 	/*
@@ -2550,10 +2635,7 @@ static int atcphy_resume_noirq(struct device *dev)
 	 * connection that survived sleep. Errors are logged but not returned;
 	 * a replug recovers the port via the regular mux path.
 	 */
-	atcphy_usb2_power_off(atcphy);
-	atcphy_power_off(atcphy);
-	atcphy_setup_pipehandler(atcphy);
-	atcphy->mode = APPLE_ATCPHY_MODE_OFF;
+	atcphy_rebuild_baseline(atcphy);
 
 	if (atcphy->req_mode == APPLE_ATCPHY_MODE_OFF)
 		return 0;
@@ -2574,7 +2656,10 @@ static int atcphy_resume_noirq(struct device *dev)
 	return 0;
 }
 
-static DEFINE_NOIRQ_DEV_PM_OPS(atcphy_pm_ops, atcphy_suspend_noirq, atcphy_resume_noirq);
+static const struct dev_pm_ops atcphy_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(atcphy_suspend_noirq, atcphy_resume_noirq)
+	RUNTIME_PM_OPS(NULL, atcphy_runtime_resume, NULL)
+};
 
 static const struct atcphy_hw atcphy_hw_t8103 = {
 	.gen = ATCPHY_GENERATION_T8103,
@@ -2599,7 +2684,7 @@ static struct platform_driver atcphy_driver = {
 	.driver = {
 		.name = "phy-apple-atc",
 		.of_match_table = atcphy_match,
-		.pm = pm_sleep_ptr(&atcphy_pm_ops),
+		.pm = pm_ptr(&atcphy_pm_ops),
 	},
 	.probe = atcphy_probe,
 };
