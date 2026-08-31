@@ -18,6 +18,7 @@
 #include <linux/of_device.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
+#include <linux/pm_runtime.h>
 
 /*
  * T602x register interface is cleary different so most of the names below are
@@ -96,6 +97,7 @@ struct apple_dpxbar_hw {
 struct apple_dpxbar {
 	struct device *dev;
 	const struct apple_dpxbar_hw *hw;
+	int (*raw_set)(struct mux_control *mux, int state);
 	void __iomem *regs;
 	int selected_dispext[MUX_MAX];
 	spinlock_t lock;
@@ -120,7 +122,7 @@ static inline void dpxbar_clear32(struct apple_dpxbar *xbar, u32 reg, u32 clear)
 	dpxbar_mask32(xbar, reg, clear, 0);
 }
 
-static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
+static int __apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
 	unsigned int index = mux_control_get_index(mux);
@@ -223,7 +225,7 @@ static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
 	return ret;
 }
 
-static int apple_dpxbar_set(struct mux_control *mux, int state)
+static int __apple_dpxbar_set(struct mux_control *mux, int state)
 {
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
 	unsigned int index = mux_control_get_index(mux);
@@ -358,6 +360,49 @@ static int apple_dpxbar_set(struct mux_control *mux, int state)
 	return ret;
 }
 
+/*
+ * Runtime PM wrapper around the raw set functions: the crossbar registers
+ * are only accessible while the power domain is up, and the device only
+ * counts as busy while at least one route is selected, so an idle crossbar
+ * lets its (ATC) power domain shut off.
+ */
+static int apple_dpxbar_rpm_set(struct mux_control *mux, int state,
+				int (*raw_set)(struct mux_control *, int))
+{
+	struct apple_dpxbar *dpxbar = mux_chip_priv(mux->chip);
+	struct device *dev = dpxbar->dev;
+	unsigned int index = mux_control_get_index(mux);
+	bool was_active, now_active;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret < 0)
+		return ret;
+
+	was_active = dpxbar->selected_dispext[index] >= 0;
+	ret = raw_set(mux, state);
+	if (ret == 0) {
+		now_active = dpxbar->selected_dispext[index] >= 0;
+		if (now_active && !was_active)
+			pm_runtime_get_noresume(dev);
+		else if (!now_active && was_active)
+			pm_runtime_put_noidle(dev);
+	}
+	pm_runtime_put(dev);
+
+	return ret;
+}
+
+static int apple_dpxbar_set(struct mux_control *mux, int state)
+{
+	return apple_dpxbar_rpm_set(mux, state, __apple_dpxbar_set);
+}
+
+static int apple_dpxbar_set_t602x(struct mux_control *mux, int state)
+{
+	return apple_dpxbar_rpm_set(mux, state, __apple_dpxbar_set_t602x);
+}
+
 static const struct mux_control_ops apple_dpxbar_ops = {
 	.set = apple_dpxbar_set,
 };
@@ -377,17 +422,17 @@ static void apple_dpxbar_apply_tunable(struct apple_dpxbar *dpxbar)
 	readl(dpxbar->regs + UNK_TUNABLE);
 }
 
-static int apple_dpxbar_resume_noirq(struct device *dev)
+/*
+ * All register state is lost when the power domain shuts off. The routes
+ * cached by the mux core are still valid, replay them; the shadow route
+ * state is cleared first because the previous routes no longer exist in
+ * hardware. Uses the raw set functions: the runtime PM wrapper must not
+ * be re-entered from PM callbacks.
+ */
+static void apple_dpxbar_restore(struct mux_chip *mux_chip)
 {
-	struct mux_chip *mux_chip = dev_get_drvdata(dev);
 	struct apple_dpxbar *dpxbar = mux_chip_priv(mux_chip);
 
-	/*
-	 * All register state is lost if the power domain was shut off during
-	 * sleep. The routes cached by the mux core are still valid, replay
-	 * them; the shadow route state is cleared first because the previous
-	 * routes no longer exist in hardware.
-	 */
 	apple_dpxbar_apply_tunable(dpxbar);
 
 	for (unsigned int i = 0; i < MUX_MAX; ++i)
@@ -397,8 +442,28 @@ static int apple_dpxbar_resume_noirq(struct device *dev)
 		struct mux_control *mux = &mux_chip->mux[i];
 		int state = mux->cached_state;
 
-		mux_chip->ops->set(mux, state < 0 ? MUX_IDLE_DISCONNECT : state);
+		dpxbar->raw_set(mux, state < 0 ? MUX_IDLE_DISCONNECT : state);
 	}
+}
+
+static int apple_dpxbar_runtime_resume(struct device *dev)
+{
+	apple_dpxbar_restore(dev_get_drvdata(dev));
+
+	return 0;
+}
+
+static int apple_dpxbar_resume_noirq(struct device *dev)
+{
+	/*
+	 * A runtime-suspended crossbar has no routes to restore and its
+	 * domain may still be off; the replay happens in runtime resume
+	 * on first use instead.
+	 */
+	if (pm_runtime_status_suspended(dev))
+		return 0;
+
+	apple_dpxbar_restore(dev_get_drvdata(dev));
 
 	return 0;
 }
@@ -422,11 +487,21 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 
 	dpxbar->dev = dev;
 	dpxbar->hw = hw;
+	dpxbar->raw_set = (hw->ops == &apple_dpxbar_t602x_ops) ?
+				  __apple_dpxbar_set_t602x :
+				  __apple_dpxbar_set;
 	dpxbar->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dpxbar->regs))
 		return PTR_ERR(dpxbar->regs);
 
 	platform_set_drvdata(pdev, mux_chip);
+
+	/* the power domain is up while we probe; keep it so until done */
+	pm_runtime_set_active(dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret < 0)
+		return ret;
+	pm_runtime_get_noresume(dev);
 
 	apple_dpxbar_apply_tunable(dpxbar);
 
@@ -437,6 +512,7 @@ static int apple_dpxbar_probe(struct platform_device *pdev)
 	}
 
 	ret = devm_mux_chip_register(dev, mux_chip);
+	pm_runtime_put(dev);
 	if (ret < 0)
 		return ret;
 
@@ -487,14 +563,16 @@ static const struct of_device_id apple_dpxbar_ids[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_dpxbar_ids);
 
-static DEFINE_NOIRQ_DEV_PM_OPS(apple_dpxbar_pm_ops, NULL,
-			       apple_dpxbar_resume_noirq);
+static const struct dev_pm_ops apple_dpxbar_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, apple_dpxbar_resume_noirq)
+	RUNTIME_PM_OPS(NULL, apple_dpxbar_runtime_resume, NULL)
+};
 
 static struct platform_driver apple_dpxbar_driver = {
 	.driver = {
 		.name = "apple-display-crossbar",
 		.of_match_table	= apple_dpxbar_ids,
-		.pm = pm_sleep_ptr(&apple_dpxbar_pm_ops),
+		.pm = pm_ptr(&apple_dpxbar_pm_ops),
 	},
 	.probe = apple_dpxbar_probe,
 };
