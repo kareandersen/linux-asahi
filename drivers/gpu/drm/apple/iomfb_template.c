@@ -38,6 +38,7 @@
 
 extern bool force_vrr;
 extern int vrr_ts;
+extern uint vrr_min_hz;
 extern ulong swap_flags1;
 extern ulong swap_flags2;
 
@@ -1307,6 +1308,8 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	 * was switched off, which the original series never did.
 	 */
 	rate = (mode->vrr && force_vrr) ? mode->min_vrr : 0;
+	if (rate && vrr_min_hz)
+		rate = vrr_min_hz << 16;
 	if (rate != dcp->adaptive_sync_rate) {
 		dcp->adaptive_sync_rate = rate;
 		dcp_set_adaptive_sync(dcp, rate, cookie);

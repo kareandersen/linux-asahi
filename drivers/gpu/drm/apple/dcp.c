@@ -73,6 +73,11 @@ module_param(swap_flags2, ulong, 0644);
 MODULE_PARM_DESC(swap_flags2, "Value for the unknown flags2 word of every swap request "
 		 "(macOS traces show 0x4; 0 = what the driver always sent)");
 
+uint vrr_min_hz;
+module_param(vrr_min_hz, uint, 0644);
+MODULE_PARM_DESC(vrr_min_hz, "Override the minimum refresh rate programmed for adaptive sync "
+		 "(0 = the sink's range from the firmware or EDID); takes effect at the next modeset");
+
 int vrr_ts = 1;
 module_param(vrr_ts, int, 0644);
 MODULE_PARM_DESC(vrr_ts, "Swap timestamp scheme for VRR: 0 = PR #477 (CLOCK_MONOTONIC scaled, "
