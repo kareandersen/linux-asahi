@@ -96,7 +96,14 @@ int vrr_ts = 1;
 module_param(vrr_ts, int, 0644);
 MODULE_PARM_DESC(vrr_ts, "Swap timestamp scheme for VRR: 0 = PR #477 (CLOCK_MONOTONIC scaled, "
 		 "stale ts2), 1 = system counter, all three = now, 2 = ts3 one frame ahead, "
-		 "3 = ts2 and ts3 one frame ahead");
+		 "3 = ts2 and ts3 one frame ahead, 4 = ts2=ts3=next grid slot after vrr_lead_us, "
+		 "5 = ts2=now ts3=grid slot, 6 = ts2=grid slot ts3=slot+step, "
+		 "7 = ts2=frame period (duration) ts3=grid slot");
+
+uint vrr_lead_us = 3000;
+module_param(vrr_lead_us, uint, 0644);
+MODULE_PARM_DESC(vrr_lead_us, "Minimum lead time in microseconds between a swap submission and the "
+		 "presentation slot it is scheduled for (schemes 4-7)");
 
 /* copied and simplified from drm_vblank.c */
 static void send_vblank_event(struct drm_device *dev,

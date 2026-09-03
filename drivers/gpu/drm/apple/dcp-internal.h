@@ -195,6 +195,9 @@ struct apple_dcp {
 	bool vrr_enabled;
 	u32 adaptive_sync_rate;
 	u32 adaptive_sync_media;
+	/* System counter at the last swap completion: phase reference for the
+	 * panel's presentation grid (scheduled swap timestamps) */
+	u64 last_complete_cnt;
 	struct dcp_set_digital_out_mode_req mode;
 
 	/* completion for active turning true */

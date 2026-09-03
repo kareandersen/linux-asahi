@@ -41,6 +41,7 @@ extern int vrr_ts;
 extern uint vrr_min_hz;
 extern uint vrr_media_rate;
 extern uint swap_info_dump;
+extern uint vrr_lead_us;
 extern bool prop_log;
 
 static void iomfb_log_prop(struct apple_dcp *dcp, const char *what,
@@ -147,6 +148,7 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 	ktime_t now = ktime_get();
 	trace_iomfb_swap_complete(dcp, resp->swap_id);
 	dcp->last_swap_id = resp->swap_id;
+	WRITE_ONCE(dcp->last_complete_cnt, arch_timer_read_counter());
 	WRITE_ONCE(dcp->swap_count, dcp->swap_count + 1);
 
 	if (swap_info_dump) {
@@ -1598,7 +1600,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			req->swap.unk_pres_ts1 = ns_to_mach(ktime_get_ns());
 			req->swap.unk_pres_ts2 = ns_to_mach(ktime_to_ns(dcp->swap_start));
 			req->swap.unk_pres_ts3 = req->swap.unk_pres_ts1;
-		} else {
+		} else if (vrr_ts <= 3) {
 			u64 now = arch_timer_read_counter();
 			int hz = max(drm_mode_vrefresh(&crtc_state->mode), 1);
 			u64 period = arch_timer_get_cntfrq() / hz;
@@ -1606,6 +1608,36 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 			req->swap.unk_pres_ts1 = now;
 			req->swap.unk_pres_ts2 = vrr_ts >= 3 ? now + period : now;
 			req->swap.unk_pres_ts3 = vrr_ts >= 2 ? now + period : now;
+		} else {
+			/*
+			 * Scheduled presentation, the way present(at:) works on
+			 * macOS: aim every swap at a slot of the panel's grid.
+			 * The grid step is half a frame of the max-rate timing
+			 * (macOS: displayRefreshStep = 1/240 s on the j314
+			 * panel); its phase is taken from the last completion,
+			 * which the firmware signals a fixed latency after the
+			 * slot it presented in.
+			 */
+			u64 now = arch_timer_read_counter();
+			u64 freq = arch_timer_get_cntfrq();
+			int hz = max(drm_mode_vrefresh(&crtc_state->mode), 1);
+			u64 period = freq / hz, step = period / 2;
+			u64 lead = (u64)vrr_lead_us * freq / 1000000;
+			u64 ref = READ_ONCE(dcp->last_complete_cnt);
+			u64 target = now + lead;
+
+			if (ref && step) {
+				u64 rem = (target - ref) % step;
+				if (rem)
+					target += step - rem;
+			}
+			req->swap.unk_pres_ts1 = now;
+			switch (vrr_ts) {
+			case 4: req->swap.unk_pres_ts2 = target; req->swap.unk_pres_ts3 = target; break;
+			case 5: req->swap.unk_pres_ts2 = now; req->swap.unk_pres_ts3 = target; break;
+			case 6: req->swap.unk_pres_ts2 = target; req->swap.unk_pres_ts3 = target + step; break;
+			default: req->swap.unk_pres_ts2 = period; req->swap.unk_pres_ts3 = target; break;
+			}
 		}
 	}
 
