@@ -189,6 +189,8 @@ struct apple_dcp {
 	bool during_modeset;
 	bool valid_mode;
 	bool use_timestamps;
+	/* Completed swaps since probe, exported as sysfs swap_count */
+	u64 swap_count;
 	/* Adaptive sync state as last programmed into the firmware */
 	bool vrr_enabled;
 	u32 adaptive_sync_rate;

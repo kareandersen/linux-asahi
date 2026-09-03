@@ -1654,6 +1654,26 @@ static const struct component_ops dcp_comp_ops = {
 	.unbind	= dcp_comp_unbind,
 };
 
+/*
+ * Presentation counter for userspace rate matching: the driver does not use
+ * the DRM vblank machinery, so this is the only non-root view of how often
+ * the panel is fed. /sys/devices/platform/soc/<dcp>/swap_count
+ */
+static ssize_t swap_count_show(struct device *dev, struct device_attribute *attr,
+			       char *buf)
+{
+	struct apple_dcp *dcp = dev_get_drvdata(dev);
+
+	return sysfs_emit(buf, "%llu\n", READ_ONCE(dcp->swap_count));
+}
+static DEVICE_ATTR_RO(swap_count);
+
+static struct attribute *dcp_attrs[] = {
+	&dev_attr_swap_count.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(dcp);
+
 static int dcp_platform_probe(struct platform_device *pdev)
 {
 	enum dcp_firmware_version fw_compat;
@@ -1966,6 +1986,7 @@ static struct platform_driver apple_platform_driver = {
 		.name = "apple-dcp",
 		.of_match_table	= of_match,
 		.pm = pm_sleep_ptr(&dcp_platform_pm_ops),
+		.dev_groups = dcp_groups,
 	},
 };
 
