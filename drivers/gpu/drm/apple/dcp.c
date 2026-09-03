@@ -63,6 +63,12 @@ bool force_vrr;
 module_param(force_vrr, bool, 0644);
 MODULE_PARM_DESC(force_vrr, "Always enable Adaptive Sync/ProMotion on supported displays");
 
+int vrr_ts = 1;
+module_param(vrr_ts, int, 0644);
+MODULE_PARM_DESC(vrr_ts, "Swap timestamp scheme for VRR: 0 = PR #477 (CLOCK_MONOTONIC scaled, "
+		 "stale ts2), 1 = system counter, all three = now, 2 = ts3 one frame ahead, "
+		 "3 = ts2 and ts3 one frame ahead");
+
 /* copied and simplified from drm_vblank.c */
 static void send_vblank_event(struct drm_device *dev,
 		struct drm_pending_vblank_event *e,

@@ -16,6 +16,8 @@
 #include <linux/of_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/slab.h>
+#include <clocksource/arm_arch_timer.h>
+#include <asm/arch_timer.h>
 
 #include <drm/drm_fb_dma_helper.h>
 #include <drm/drm_fourcc.h>
@@ -35,6 +37,7 @@
 #define REG_DOORBELL_BIT(idx) (2 + (idx))
 
 extern bool force_vrr;
+extern int vrr_ts;
 
 struct dcp_wait_cookie {
 	struct kref refcount;
@@ -1460,14 +1463,27 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 	if (has_surface && (dcp->use_timestamps || dcp->vrr_enabled)) {
 		/*
-		 * TODO: ascertain with certainty what these timestamps
-		 * are. They are something to do with presentation timing,
-		 * but that is all we know for sure. These values seem to
-		 * work well with VRR.
+		 * Presentation timing for the swap, meaning of the three
+		 * fields still unknown. PR #477 sent CLOCK_MONOTONIC scaled
+		 * to 24 MHz, which is the firmware's past by the whole boot
+		 * time, and a stale swap_start; on a j314s that paced the
+		 * panel in 1/240 s steps only. The firmware's own clock is
+		 * the ARM system counter, so try that, selectable at runtime
+		 * through the vrr_ts parameter for A/B testing.
 		 */
-		req->swap.unk_pres_ts1 = ns_to_mach(ktime_get_ns());
-		req->swap.unk_pres_ts2 = ns_to_mach(ktime_to_ns(dcp->swap_start));
-		req->swap.unk_pres_ts3 = req->swap.unk_pres_ts1;
+		if (vrr_ts <= 0) {
+			req->swap.unk_pres_ts1 = ns_to_mach(ktime_get_ns());
+			req->swap.unk_pres_ts2 = ns_to_mach(ktime_to_ns(dcp->swap_start));
+			req->swap.unk_pres_ts3 = req->swap.unk_pres_ts1;
+		} else {
+			u64 now = arch_timer_read_counter();
+			int hz = max(drm_mode_vrefresh(&crtc_state->mode), 1);
+			u64 period = arch_timer_get_cntfrq() / hz;
+
+			req->swap.unk_pres_ts1 = now;
+			req->swap.unk_pres_ts2 = vrr_ts >= 3 ? now + period : now;
+			req->swap.unk_pres_ts3 = vrr_ts >= 2 ? now + period : now;
+		}
 	}
 
 	/* These fields should be set together */
