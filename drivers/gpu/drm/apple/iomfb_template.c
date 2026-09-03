@@ -40,6 +40,7 @@ extern bool force_vrr;
 extern int vrr_ts;
 extern uint vrr_min_hz;
 extern uint vrr_media_rate;
+extern uint swap_info_dump;
 extern bool prop_log;
 
 static void iomfb_log_prop(struct apple_dcp *dcp, const char *what,
@@ -147,6 +148,15 @@ static void dcpep_cb_swap_complete(struct apple_dcp *dcp,
 	trace_iomfb_swap_complete(dcp, resp->swap_id);
 	dcp->last_swap_id = resp->swap_id;
 	WRITE_ONCE(dcp->swap_count, dcp->swap_count + 1);
+
+	if (swap_info_dump) {
+		swap_info_dump--;
+		dev_info(dcp->dev, "swap_info swap_id:%u null:%u data:%016llx cnt:%llu unkint:%u\n",
+			 resp->swap_id, resp->swap_info_null, (u64)resp->swap_data,
+			 arch_timer_read_counter(), resp->unkint);
+		print_hex_dump(KERN_INFO, "swap_info: ", DUMP_PREFIX_OFFSET, 32, 4,
+			       resp->swap_info, sizeof(resp->swap_info), false);
+	}
 
 	dcp_drm_crtc_page_flip(dcp, now);
 	if (dcp->crc_enabled) {

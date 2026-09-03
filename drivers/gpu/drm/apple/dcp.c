@@ -77,6 +77,11 @@ bool prop_log;
 module_param(prop_log, bool, 0644);
 MODULE_PARM_DESC(prop_log, "Log the firmware's property queries and announcements");
 
+uint swap_info_dump;
+module_param(swap_info_dump, uint, 0644);
+MODULE_PARM_DESC(swap_info_dump, "Hex-dump the firmware's swap_info blob for the next N completed "
+		 "swaps (with the system counter at completion), to locate its presentation timestamp");
+
 uint vrr_media_rate;
 module_param(vrr_media_rate, uint, 0644);
 MODULE_PARM_DESC(vrr_media_rate, "mediaTargetRate for the adaptive sync parameter, 16.16 fixed "
