@@ -39,6 +39,21 @@
 extern bool force_vrr;
 extern int vrr_ts;
 extern uint vrr_min_hz;
+extern bool prop_log;
+
+static void iomfb_log_prop(struct apple_dcp *dcp, const char *what,
+			   const char *obj, const char *key, const void *val,
+			   size_t n)
+{
+	if (!prop_log)
+		return;
+	if (obj)
+		dev_info(dcp->dev, "prop %s %c%c%c%c/%.64s = %*phN\n", what,
+			 obj[3], obj[2], obj[1], obj[0], key, (int)n, val);
+	else
+		dev_info(dcp->dev, "prop %s %.64s = %*phN\n", what, key,
+			 (int)n, val);
+}
 extern ulong swap_flags1;
 extern ulong swap_flags2;
 
@@ -207,6 +222,9 @@ static bool iomfbep_cb_match_backlight_service(struct apple_dcp *dcp, int tag, v
 
 static void iomfb_cb_pr_publish(struct apple_dcp *dcp, struct iomfb_property *prop)
 {
+	if (prop_log)
+		dev_info(dcp->dev, "prop publish id:%u = %u\n", prop->id, prop->value);
+
 	switch (prop->id) {
 	case IOMFB_PROPERTY_NITS:
 	{
@@ -231,6 +249,9 @@ dcpep_cb_get_uint_prop(struct apple_dcp *dcp, struct dcp_get_uint_prop_req *req)
 	    .value = 0
 	};
 
+	iomfb_log_prop(dcp, "get_uint", req->obj, req->key, &req->value,
+		       req->value_null ? 0 : sizeof(req->value));
+
 	if (dcp->panel.has_mini_led &&
 	    memcmp(req->obj, "SUMP", sizeof(req->obj)) == 0) { /* "PMUS */
 	    if (strncmp(req->key, "Temperature", sizeof(req->key)) == 0) {
@@ -249,6 +270,9 @@ dcpep_cb_get_uint_prop(struct apple_dcp *dcp, struct dcp_get_uint_prop_req *req)
 static u8 iomfbep_cb_sr_set_property_int(struct apple_dcp *dcp,
 					 struct iomfb_sr_set_property_int_req *req)
 {
+	iomfb_log_prop(dcp, "sr_set_int", req->obj, req->key, &req->value,
+		       req->value_null ? 0 : sizeof(req->value));
+
 	if (memcmp(req->obj, "FMOI", sizeof(req->obj)) == 0) { /* "IOMF */
 		if (strncmp(req->key, "Brightness_Scale", sizeof(req->key)) == 0) {
 			if (!req->value_null)
@@ -261,7 +285,56 @@ static u8 iomfbep_cb_sr_set_property_int(struct apple_dcp *dcp,
 
 static void iomfbep_cb_set_fx_prop(struct apple_dcp *dcp, struct iomfb_set_fx_prop_req *req)
 {
-    // TODO: trace this, see if there properties which needs to used later
+	iomfb_log_prop(dcp, "set_fx", req->obj, req->key, &req->value,
+		       sizeof(req->value));
+}
+
+static void iomfbep_cb_set_number_property(struct apple_dcp *dcp,
+					   struct iomfb_prop_key_req *req)
+{
+	iomfb_log_prop(dcp, "set_number", NULL, req->key, req->value, 4);
+}
+
+static void iomfbep_cb_set_boolean_property(struct apple_dcp *dcp,
+					    struct iomfb_prop_key_req *req)
+{
+	iomfb_log_prop(dcp, "set_bool", NULL, req->key, req->value, 4);
+}
+
+static void iomfbep_cb_sr_set_uint_prop(struct apple_dcp *dcp,
+					struct iomfb_sr_prop_req *req)
+{
+	iomfb_log_prop(dcp, "sr_set_uint", req->obj, req->key, req->value, 4);
+}
+
+static u8 iomfbep_cb_sr_set_property_other(struct apple_dcp *dcp,
+					   struct iomfb_sr_prop_req *req)
+{
+	iomfb_log_prop(dcp, "sr_set_other", req->obj, req->key, req->value, 16);
+	return 1;
+}
+
+static u8 iomfbep_cb_set_property_int(struct apple_dcp *dcp,
+				      struct iomfb_prop_key_req *req)
+{
+	iomfb_log_prop(dcp, "setProperty_int", NULL, req->key, req->value, 9);
+	return 1;
+}
+
+static u8 iomfbep_cb_set_property_bool(struct apple_dcp *dcp,
+				       struct iomfb_prop_key_req *req)
+{
+	iomfb_log_prop(dcp, "setProperty_bool", NULL, req->key, req->value, 5);
+	return 1;
+}
+
+static u8 iomfbep_cb_set_property_str(struct apple_dcp *dcp,
+				      struct iomfb_prop_key_req *req)
+{
+	if (prop_log)
+		dev_info(dcp->dev, "prop setProperty_str %.64s = \"%.64s\"\n",
+			 req->key, (const char *)req->value);
+	return 1;
 }
 
 /*
@@ -740,6 +813,9 @@ static struct dcp_set_frame_sync_props_resp
 dcpep_cb_set_frame_sync_props(struct apple_dcp *dcp,
 			      struct dcp_set_frame_sync_props_req *req)
 {
+	iomfb_log_prop(dcp, "frame_sync_props", NULL,
+		       req->frame_sync_props_null ? "(null)" : "", &req->props,
+		       sizeof(req->props));
 	return (struct dcp_set_frame_sync_props_resp){};
 }
 
@@ -1111,6 +1187,20 @@ TRAMPOLINE_IN(trampoline_swap_complete, dcpep_cb_swap_complete,
 	      struct DCP_FW_NAME(dc_swap_complete_resp));
 TRAMPOLINE_INOUT(trampoline_get_uint_prop, dcpep_cb_get_uint_prop,
 		 struct dcp_get_uint_prop_req, struct dcp_get_uint_prop_resp);
+TRAMPOLINE_IN(trampoline_set_number_property, iomfbep_cb_set_number_property,
+	      struct iomfb_prop_key_req);
+TRAMPOLINE_IN(trampoline_set_boolean_property, iomfbep_cb_set_boolean_property,
+	      struct iomfb_prop_key_req);
+TRAMPOLINE_IN(trampoline_sr_set_uint_prop, iomfbep_cb_sr_set_uint_prop,
+	      struct iomfb_sr_prop_req);
+TRAMPOLINE_INOUT(trampoline_sr_set_property_other, iomfbep_cb_sr_set_property_other,
+		 struct iomfb_sr_prop_req, u8);
+TRAMPOLINE_INOUT(trampoline_set_property_int, iomfbep_cb_set_property_int,
+		 struct iomfb_prop_key_req, u8);
+TRAMPOLINE_INOUT(trampoline_set_property_bool, iomfbep_cb_set_property_bool,
+		 struct iomfb_prop_key_req, u8);
+TRAMPOLINE_INOUT(trampoline_set_property_str, iomfbep_cb_set_property_str,
+		 struct iomfb_prop_key_req, u8);
 TRAMPOLINE_IN(trampoline_set_fx_prop, iomfbep_cb_set_fx_prop,
 	      struct iomfb_set_fx_prop_req)
 TRAMPOLINE_INOUT(trampoline_map_piodma, dcpep_cb_map_piodma,

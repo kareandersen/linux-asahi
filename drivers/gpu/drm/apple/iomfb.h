@@ -277,6 +277,18 @@ struct iomfb_sr_set_property_int_req {
 	u8 padding[3];
 } __packed;
 
+/* Generic views for logging the firmware's property traffic */
+struct iomfb_prop_key_req {
+	char key[0x40];
+	u8 value[16];
+} __packed;
+
+struct iomfb_sr_prop_req {
+	char obj[4];
+	char key[0x40];
+	u8 value[16];
+} __packed;
+
 struct iomfb_set_fx_prop_req {
 	char obj[4];
 	char key[0x40];

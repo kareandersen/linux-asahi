@@ -73,6 +73,10 @@ module_param(swap_flags2, ulong, 0644);
 MODULE_PARM_DESC(swap_flags2, "Value for the unknown flags2 word of every swap request "
 		 "(macOS traces show 0x4; 0 = what the driver always sent)");
 
+bool prop_log;
+module_param(prop_log, bool, 0644);
+MODULE_PARM_DESC(prop_log, "Log the firmware's property queries and announcements");
+
 uint vrr_min_hz;
 module_param(vrr_min_hz, uint, 0644);
 MODULE_PARM_DESC(vrr_min_hz, "Override the minimum refresh rate programmed for adaptive sync "
