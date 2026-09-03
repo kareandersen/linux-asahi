@@ -140,6 +140,9 @@ void dcp_connector_invalidate_edid(struct apple_connector *connector)
 	drm_edid = connector->drm_edid;
 	connector->drm_edid = NULL;
 	drm_edid_free(drm_edid);
+
+	/* Re-evaluated from the next TimingElements */
+	drm_connector_set_vrr_capable_property(&connector->base, false);
 }
 
 static void dcp_connector_set_dict(struct apple_connector *connector,

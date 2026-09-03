@@ -549,7 +549,8 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 				 struct dcp_set_dcpav_prop_end_req *req)
 {
 	struct dcp_parse_ctx ctx;
-	int ret;
+	bool vrr = false;
+	int ret, i;
 
 	if (!dcp->chunks.data) {
 		dev_warn(dcp->dev, "ignoring spurious end\n");
@@ -586,6 +587,20 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 		}
 		if (dcp->nr_modes == 0)
 			dev_warn(dcp->dev, "TimingElements without valid modes!\n");
+
+		/*
+		 * Toggling adaptive sync per CRTC state would need a modeset
+		 * the firmware does not allow, so it is only advertised while
+		 * force_vrr keeps the firmware in adaptive sync mode anyway.
+		 * Without the property the compositor paces every frame on
+		 * the fixed refresh clock and the panel never sees on-demand
+		 * presentation.
+		 */
+		for (i = 0; i < dcp->nr_modes; i++)
+			vrr |= dcp->modes[i].vrr;
+		if (dcp->connector)
+			drm_connector_set_vrr_capable_property(
+				&dcp->connector->base, force_vrr && vrr);
 
 		/*
 		 * A mode list which arrives after the hotplug callback - the
