@@ -548,9 +548,8 @@ static u8 dcpep_cb_prop_chunk(struct apple_dcp *dcp,
 static bool dcpep_process_chunks(struct apple_dcp *dcp,
 				 struct dcp_set_dcpav_prop_end_req *req)
 {
-	// struct apple_connector *connector = dcp->connector;
 	struct dcp_parse_ctx ctx;
-	int ret; //, i;
+	int ret;
 
 	if (!dcp->chunks.data) {
 		dev_warn(dcp->dev, "ignoring spurious end\n");
@@ -609,15 +608,6 @@ static bool dcpep_process_chunks(struct apple_dcp *dcp,
 
 		dcp_set_dimensions(dcp);
 	}
-
-	// if (connector) {
-	// 	for (i = 0; i < dcp->nr_modes; i++) {
-	// 		if (dcp->modes[i].vrr) {
-	// 			drm_connector_set_vrr_capable_property(&connector->base, true);
-	// 			break;
-	// 		}
-	// 	}
-	// }
 
 	return true;
 }
@@ -896,6 +886,13 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	struct dcp_wait_cookie *poff_cookie;
 	struct dcp_swap_start_req swap_req = { 0 };
 	struct DCP_FW_NAME(dcp_swap_submit_req) *swap = &DCP_FW_UNION(dcp->swap);
+
+	/*
+	 * Whether minRR survives a power cycle is unknown; assume it does
+	 * not, so the first modeset after poweron programs it again.
+	 */
+	dcp->vrr_enabled = false;
+	dcp->adaptive_sync_rate = 0;
 
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
@@ -1204,6 +1201,9 @@ static void complete_set_digital_out_mode(struct apple_dcp *dcp, void *data,
 /* Changes to Adaptive Sync require a trip through set_digital_out_mode */
 static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out, void *cookie)
 {
+	dev_info(dcp->dev, "set_parameter(adaptive_sync minRR:%u) returned %u\n",
+		 dcp->adaptive_sync_rate, *(u32 *)out);
+
 	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 				 complete_set_digital_out_mode, cookie);
 }
@@ -1234,6 +1234,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_display_mode *mode;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode *cmode = NULL;
+	u32 rate;
 	int ret;
 
 	mode = lookup_mode(dcp, &crtc_state->mode);
@@ -1267,9 +1268,6 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 		.timing_mode_id = mode->timing_mode_id
 	};
 
-	/* Use DCP swap timestamps on MacBook Pros with VRR */
-	dcp->use_timestamps = mode->vrr && dcp->main_display;
-
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie) {
 		return -ENOMEM;
@@ -1282,8 +1280,16 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 
 	dcp->during_modeset = true;
 
-	if (mode->vrr) {
-		dcp_set_adaptive_sync(dcp, force_vrr ? mode->min_vrr : 0, cookie);
+	/*
+	 * minRR persists in the firmware across modesets, so only pay the
+	 * extra set_parameter round trip when it actually changes. That
+	 * also clears it again when leaving a VRR mode or when force_vrr
+	 * was switched off, which the original series never did.
+	 */
+	rate = (mode->vrr && force_vrr) ? mode->min_vrr : 0;
+	if (rate != dcp->adaptive_sync_rate) {
+		dcp->adaptive_sync_rate = rate;
+		dcp_set_adaptive_sync(dcp, rate, cookie);
 	} else {
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);
@@ -1315,7 +1321,13 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 			jiffies_to_msecs(ret));
 	}
 	dcp->valid_mode = true;
-	dcp->vrr_enabled = mode->vrr && force_vrr;
+	dcp->vrr_enabled = rate != 0;
+	/*
+	 * Swap timestamps drive the 120 Hz mode on the MacBook Pro panels
+	 * even without adaptive sync; with adaptive sync on they set the
+	 * pace on any display. Both flags only change once the mode took.
+	 */
+	dcp->use_timestamps = mode->vrr && dcp->main_display;
 
 	return 0;
 }
@@ -1431,7 +1443,7 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 		req->clear = 1;
 	}
 
-	if (has_surface && (dcp->use_timestamps || crtc_state->vrr_enabled || force_vrr)) {
+	if (has_surface && (dcp->use_timestamps || dcp->vrr_enabled)) {
 		/*
 		 * TODO: ascertain with certainty what these timestamps
 		 * are. They are something to do with presentation timing,

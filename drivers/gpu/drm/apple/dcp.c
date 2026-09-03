@@ -258,6 +258,8 @@ static void dcp_rtk_crashed(void *cookie, const void *crashlog, size_t crashlog_
 	struct apple_dcp *dcp = cookie;
 
 	dcp->crashed = true;
+	dcp->vrr_enabled = false;
+	dcp->adaptive_sync_rate = 0;
 	dev_err(dcp->dev, "DCP has crashed\n");
 	if (dcp->connector) {
 		dcp->connector->connected = 0;
@@ -348,10 +350,6 @@ int dcp_crtc_atomic_check(struct drm_crtc *crtc, struct drm_atomic_state *state)
 		dev_err(dcp->dev, "crtc_atomic_check: disconnected but no modeset\n");
 		return -EINVAL;
 	}
-
-	// if (dcp->vrr_enabled != crtc_state->vrr_enabled) {
-	// 	crtc_state->mode_changed = true;
-	// }
 
 	return 0;
 }

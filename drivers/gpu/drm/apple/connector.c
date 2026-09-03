@@ -140,13 +140,6 @@ void dcp_connector_invalidate_edid(struct apple_connector *connector)
 	drm_edid = connector->drm_edid;
 	connector->drm_edid = NULL;
 	drm_edid_free(drm_edid);
-
-	/*
-	 * The sink's VRR capability is derived from the mode list that
-	 * arrives with the next TimingElements, so it goes away with the
-	 * EDID. dcpep_process_chunks() sets it again once a new list is in.
-	 */
-	drm_connector_set_vrr_capable_property(&connector->base, false);
 }
 
 static void dcp_connector_set_dict(struct apple_connector *connector,

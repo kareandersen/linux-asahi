@@ -189,7 +189,9 @@ struct apple_dcp {
 	bool during_modeset;
 	bool valid_mode;
 	bool use_timestamps;
+	/* Adaptive sync state as last programmed into the firmware */
 	bool vrr_enabled;
+	u32 adaptive_sync_rate;
 	struct dcp_set_digital_out_mode_req mode;
 
 	/* completion for active turning true */
