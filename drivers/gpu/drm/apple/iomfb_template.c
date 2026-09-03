@@ -39,6 +39,7 @@
 extern bool force_vrr;
 extern int vrr_ts;
 extern uint vrr_min_hz;
+extern uint vrr_media_rate;
 extern bool prop_log;
 
 static void iomfb_log_prop(struct apple_dcp *dcp, const char *what,
@@ -991,6 +992,7 @@ void DCP_FW_NAME(iomfb_poweroff)(struct apple_dcp *dcp)
 	 */
 	dcp->vrr_enabled = false;
 	dcp->adaptive_sync_rate = 0;
+	dcp->adaptive_sync_media = 0;
 
 	cookie = kzalloc(sizeof(*cookie), GFP_KERNEL);
 	if (!cookie)
@@ -1313,20 +1315,21 @@ static void complete_set_digital_out_mode(struct apple_dcp *dcp, void *data,
 /* Changes to Adaptive Sync require a trip through set_digital_out_mode */
 static void dcp_on_set_adaptive_sync(struct apple_dcp *dcp, void *out, void *cookie)
 {
-	dev_info(dcp->dev, "set_parameter(adaptive_sync minRR:%u) returned %u\n",
-		 dcp->adaptive_sync_rate, *(u32 *)out);
+	dev_info(dcp->dev, "set_parameter(adaptive_sync minRR:%u media:%u) returned %u\n",
+		 dcp->adaptive_sync_rate, dcp->adaptive_sync_media, *(u32 *)out);
 
 	dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 				 complete_set_digital_out_mode, cookie);
 }
 
-static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 rate, void *cookie)
+static void dcp_set_adaptive_sync(struct apple_dcp *dcp, u32 rate, u32 media,
+				  void *cookie)
 {
 	struct dcp_set_parameter_dcp param = {
 		.param = IOMFBPARAM_ADAPTIVE_SYNC,
 		.value = {
 			rate,              /* minRR */
-			0,                 /* mediaTargetRate */
+			media,             /* mediaTargetRate */
 			0,                 /* Fractional Rate (?) */
 			0,                 /* unused */
 		},
@@ -1346,7 +1349,7 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	struct dcp_display_mode *mode;
 	struct dcp_wait_cookie *cookie;
 	struct dcp_color_mode *cmode = NULL;
-	u32 rate;
+	u32 rate, media;
 	int ret;
 
 	mode = lookup_mode(dcp, &crtc_state->mode);
@@ -1404,9 +1407,11 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	/* The firmware happily programs a floor above the mode's own rate */
 	if (rate > (u32)drm_mode_vrefresh(&crtc_state->mode) << 16)
 		rate = 0;
-	if (rate != dcp->adaptive_sync_rate) {
+	media = rate ? vrr_media_rate : 0;
+	if (rate != dcp->adaptive_sync_rate || media != dcp->adaptive_sync_media) {
 		dcp->adaptive_sync_rate = rate;
-		dcp_set_adaptive_sync(dcp, rate, cookie);
+		dcp->adaptive_sync_media = media;
+		dcp_set_adaptive_sync(dcp, rate, media, cookie);
 	} else {
 		dcp_set_digital_out_mode(dcp, false, &dcp->mode,
 					 complete_set_digital_out_mode, cookie);

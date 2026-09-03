@@ -77,6 +77,11 @@ bool prop_log;
 module_param(prop_log, bool, 0644);
 MODULE_PARM_DESC(prop_log, "Log the firmware's property queries and announcements");
 
+uint vrr_media_rate;
+module_param(vrr_media_rate, uint, 0644);
+MODULE_PARM_DESC(vrr_media_rate, "mediaTargetRate for the adaptive sync parameter, 16.16 fixed "
+		 "point (50 Hz = 3276800), 0 = none; applied at the next modeset of a VRR mode");
+
 uint vrr_min_hz;
 module_param(vrr_min_hz, uint, 0644);
 MODULE_PARM_DESC(vrr_min_hz, "Override the minimum refresh rate programmed for adaptive sync "
@@ -285,6 +290,7 @@ static void dcp_rtk_crashed(void *cookie, const void *crashlog, size_t crashlog_
 	dcp->crashed = true;
 	dcp->vrr_enabled = false;
 	dcp->adaptive_sync_rate = 0;
+	dcp->adaptive_sync_media = 0;
 	dev_err(dcp->dev, "DCP has crashed\n");
 	if (dcp->connector) {
 		dcp->connector->connected = 0;
