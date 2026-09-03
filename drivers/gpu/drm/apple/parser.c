@@ -13,6 +13,8 @@
 #endif
 
 #include "parser.h"
+
+extern bool panel_vrr_all;
 #include "trace.h"
 
 #define DCP_PARSE_HEADER 0xd3
@@ -520,11 +522,11 @@ static int parse_mode(struct dcp_parse_ctx *handle,
 	* Setting timestamps in the the swap_surface message to non-zero
 	* values drives the display at 120 fps.
 	*/
-	if (vert.precise_sync_rate >> 16 == 120 &&
+	if ((vert.precise_sync_rate >> 16 == 120 || panel_vrr_all) &&
 	    ((horiz.active == 3024 && vert.active == 1964) ||
 	     (horiz.active == 3456 && vert.active == 2234))) {
 		out->min_vrr = 24 << 16;
-		out->max_vrr = 120 << 16;
+		out->max_vrr = vert.precise_sync_rate;
 		out->vrr = true;
 	}
 

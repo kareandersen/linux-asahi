@@ -77,6 +77,12 @@ bool prop_log;
 module_param(prop_log, bool, 0644);
 MODULE_PARM_DESC(prop_log, "Log the firmware's property queries and announcements");
 
+bool panel_vrr_all;
+module_param(panel_vrr_all, bool, 0444);
+MODULE_PARM_DESC(panel_vrr_all, "Flag every timing of the j314/j316 panel as adaptive-sync capable "
+		 "(not only 120 Hz), so force_vrr programs minRR in the 60/50/48 Hz timings too; "
+		 "evaluated when the firmware sends the mode list, so set it on the kernel command line");
+
 uint swap_info_dump;
 module_param(swap_info_dump, uint, 0644);
 MODULE_PARM_DESC(swap_info_dump, "Hex-dump the firmware's swap_info blob for the next N completed "
