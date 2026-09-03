@@ -569,9 +569,18 @@ static struct DCP_FW_NAME(dcp_map_reg_resp) dcpep_cb_map_reg(struct apple_dcp *d
 	}
 }
 
+/*
+ * The firmware asks the OS for Apple device tree (EDT) properties by key.
+ * macOS serves them from the ADT display nodes; this driver has always
+ * answered "not found". Log every request to learn what it wants.
+ */
 static struct dcp_read_edt_data_resp
 dcpep_cb_read_edt_data(struct apple_dcp *dcp, struct dcp_read_edt_data_req *req)
 {
+	dev_info(dcp->dev, "edt read %.64s count:%u in:%*phN -> not found\n",
+		 req->key, req->count,
+		 (int)min_t(u32, req->count, 8) * 4, req->value);
+
 	return (struct dcp_read_edt_data_resp){
 		.value[0] = req->value[0],
 		.ret = 0,
