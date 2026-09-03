@@ -1310,6 +1310,9 @@ int DCP_FW_NAME(iomfb_modeset)(struct apple_dcp *dcp,
 	rate = (mode->vrr && force_vrr) ? mode->min_vrr : 0;
 	if (rate && vrr_min_hz)
 		rate = vrr_min_hz << 16;
+	/* The firmware happily programs a floor above the mode's own rate */
+	if (rate > (u32)drm_mode_vrefresh(&crtc_state->mode) << 16)
+		rate = 0;
 	if (rate != dcp->adaptive_sync_rate) {
 		dcp->adaptive_sync_rate = rate;
 		dcp_set_adaptive_sync(dcp, rate, cookie);
