@@ -38,6 +38,8 @@
 
 extern bool force_vrr;
 extern int vrr_ts;
+extern ulong swap_flags1;
+extern ulong swap_flags2;
 
 struct dcp_wait_cookie {
 	struct kref refcount;
@@ -1488,6 +1490,10 @@ void DCP_FW_NAME(iomfb_flush)(struct apple_dcp *dcp, struct drm_crtc *crtc, stru
 
 	/* These fields should be set together */
 	req->swap.swap_completed = req->swap.swap_enabled;
+
+	/* Unknown; macOS sets them, the driver never did. Experiment knob. */
+	req->swap.flags1 = swap_flags1;
+	req->swap.flags2 = swap_flags2;
 
 	/* update brightness if changed */
 	if (dcp_has_panel(dcp) && dcp->brightness.update) {

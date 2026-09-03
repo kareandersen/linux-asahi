@@ -63,6 +63,16 @@ bool force_vrr;
 module_param(force_vrr, bool, 0644);
 MODULE_PARM_DESC(force_vrr, "Always enable Adaptive Sync/ProMotion on supported displays");
 
+ulong swap_flags1;
+module_param(swap_flags1, ulong, 0644);
+MODULE_PARM_DESC(swap_flags1, "Value for the unknown flags1 word of every swap request "
+		 "(macOS traces show 0x861202; 0 = what the driver always sent)");
+
+ulong swap_flags2;
+module_param(swap_flags2, ulong, 0644);
+MODULE_PARM_DESC(swap_flags2, "Value for the unknown flags2 word of every swap request "
+		 "(macOS traces show 0x4; 0 = what the driver always sent)");
+
 int vrr_ts = 1;
 module_param(vrr_ts, int, 0644);
 MODULE_PARM_DESC(vrr_ts, "Swap timestamp scheme for VRR: 0 = PR #477 (CLOCK_MONOTONIC scaled, "
