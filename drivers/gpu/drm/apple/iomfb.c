@@ -341,6 +341,8 @@ static void dcpep_got_msg(struct apple_dcp *dcp, u64 message)
 		dcpep_handle_cb(dcp, ctx_id, data, length, offset);
 }
 
+extern bool force_vrr;
+
 int dcp_get_modes(struct drm_connector *connector)
 {
 	struct apple_connector *apple_connector = to_apple_connector(connector);
@@ -375,6 +377,19 @@ int dcp_get_modes(struct drm_connector *connector)
 	}
 	if (dcp->nr_modes && apple_connector->drm_edid)
 		drm_edid_connector_update(connector, apple_connector->drm_edid);
+
+	/*
+	 * Re-evaluate on every probe so a runtime change of force_vrr takes
+	 * effect after `echo detect > /sys/class/drm/<connector>/status`,
+	 * not only when the firmware next sends TimingElements.
+	 */
+	{
+		bool vrr = false;
+
+		for (i = 0; i < dcp->nr_modes; i++)
+			vrr |= dcp->modes[i].vrr;
+		drm_connector_set_vrr_capable_property(connector, force_vrr && vrr);
+	}
 
 	return dcp->nr_modes;
 }
